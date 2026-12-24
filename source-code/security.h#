@@ -1,8 +1,10 @@
-use "std -> regex" from "re"
-use "std -> fs"    from "fs"
-use "std -> io"    from "io"
-use "std -> hash"  from "hash"
-use "std -> process" from "proc"
+using: 2027
+
+get [std::regex as re] from [*]
+get [std::fs] from [*]
+get [std::io] from [*]
+get [std::hash] from [*]
+get [std::process as proc] from [*]
 mod util
 ;; severity: "critical" | "high" (plain string tag — see README.md's
 ;; porting notes on tagged-struct-instead-of-enum in this codebase)
@@ -78,14 +80,14 @@ pub fn confirm_dangerous(input: string) -> bool is
     if !hit.matched is return true end
 
     if hit.severity == "critical" is
-        write("\x1b[1;31m\xe2\x9a\xa0  KRYTYCZNE: " + hit.message + "\x1b[0m")
-        write("\x1b[1;33mAby kontynuować, przepisz dokładnie poniższą komendę:\x1b[0m")
-        write("\x1b[38;5;244m  " + input.trim() + "\x1b[0m")
+        writeln("\x1b[1;31m\xe2\x9a\xa0  KRYTYCZNE: " + hit.message + "\x1b[0m")
+        writeln("\x1b[1;33mAby kontynuować, przepisz dokładnie poniższą komendę:\x1b[0m")
+        writeln("\x1b[38;5;244m  " + input.trim() + "\x1b[0m")
         let answer = io::read_line("> ")
         return answer.trim() == input.trim()
     end
 
-    write("\x1b[1;31m\xe2\x9a\xa0  UWAGA: " + hit.message + "\x1b[0m")
+    writeln("\x1b[1;31m\xe2\x9a\xa0  UWAGA: " + hit.message + "\x1b[0m")
     let answer = io::read_line("\x1b[1;33mCzy na pewno chcesz kontynuować? Wpisz 'yes' aby potwierdzić: \x1b[0m")
     return answer.trim() == "yes"
 end
