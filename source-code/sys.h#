@@ -1,0 +1,212 @@
+using: 2027
+;; hsh :: sys — cienka warstwa nad libc (C interop, edycja 2027). Żadnego `sh -c`.
+
+get [std::cffi] from [*]
+
+extern static [c] is
+    include "unistd.h"
+    include "stdlib.h"
+    include "stdio.h"
+    include "string.h"
+    include "errno.h"
+    include "fcntl.h"
+    include "signal.h"
+    include "sys/wait.h"
+    include "sys/stat.h"
+    include "sys/ioctl.h"
+    include "termios.h"
+    include "poll.h"
+    include "glob.h"
+    include "fnmatch.h"
+    include "regex.h"
+    include "sys/file.h"
+    include "time.h"
+    include "sys/resource.h"
+
+    fn flush_c() = "fflush(NULL)"
+    fn hist_append_c(path: string, line: string) = "{ for (int t = 0; t < 5; t++) { int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600); if (fd < 0) return; flock(fd, LOCK_EX); struct stat a, b; if (fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_ino == b.st_ino) { size_t n = strlen(line); if (write(fd, line, n) != (ssize_t)n) {} close(fd); return; } close(fd); } }"
+    fn hist_trim_c(path: string, keep: int) = "{ int fd = open(path, O_RDWR | O_CLOEXEC); if (fd < 0) return; flock(fd, LOCK_EX); struct stat st, now; if (fstat(fd, &st) == 0 && stat(path, &now) == 0 && st.st_ino == now.st_ino && st.st_size > 0) { char* b = (char*)malloc(st.st_size); ssize_t n = 0, r; while (n < st.st_size && (r = read(fd, b + n, st.st_size - n)) > 0) n += r; long long lines = 0; for (ssize_t i = 0; i < n; i++) if (b[i] == 10) lines++; if (lines > 2 * keep) { ssize_t i = 0; long long skip = lines - keep; while (i < n && skip > 0) if (b[i++] == 10) skip--; char tmp[4200]; snprintf(tmp, sizeof tmp, \"%s.tmp\", path); int out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600); if (out >= 0) { if (write(out, b + i, n - i) == n - i) rename(tmp, path); close(out); } } free(b); } close(fd); }"
+    fn rename_c(a: string, b: string) -> i32 = "rename(a, b)"
+    fn cloexec_c(fd: i32) = "fcntl(fd, F_SETFD, FD_CLOEXEC)"
+    fn alarm_c(s: i32) = "alarm(s)"
+    fn chunk_c(fd: i32) -> string = "{ static char b[4097]; ssize_t r; do { r = read(fd, b, 4096); } while (r < 0 && errno == EINTR); b[r > 0 ? r : 0] = 0; return b; }"
+    fn now_ms_c() -> int = "{ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }"
+    fn testfile_c(op: i32, p: string) -> i32 = "{ struct stat s; if (op == 'L' || op == 'h') return lstat(p, &s) == 0 && S_ISLNK(s.st_mode); if (op == 'r') return access(p, R_OK) == 0; if (op == 'w') return access(p, W_OK) == 0; if (op == 'x') return access(p, X_OK) == 0; if (stat(p, &s) != 0) return 0; if (op == 'f') return S_ISREG(s.st_mode); if (op == 'd') return S_ISDIR(s.st_mode); if (op == 's') return s.st_size > 0; return 1; }"
+    fn newer_c(a: string, b: string) -> i32 = "{ struct stat x, y; if (stat(a, &x) != 0) return 0; if (stat(b, &y) != 0) return 1; return x.st_mtim.tv_sec > y.st_mtim.tv_sec || (x.st_mtim.tv_sec == y.st_mtim.tv_sec && x.st_mtim.tv_nsec > y.st_mtim.tv_nsec); }"
+    fn strcmp_c(a: string, b: string) -> i32 = "strcmp(a, b)"
+    fn regex_c(pat: string, s: string) -> string = "{ static char* b = 0; free(b); regex_t re; if (regcomp(&re, pat, REG_EXTENDED) != 0) { b = strdup(\"E\"); return b; } regmatch_t m[10]; if (regexec(&re, s, 10, m, 0) != 0) { regfree(&re); b = strdup(\"\"); return b; } size_t n = 2; for (size_t i = 0; i <= re.re_nsub && i < 10; i++) if (m[i].rm_so >= 0) n += m[i].rm_eo - m[i].rm_so + 1; else n += 1; b = (char*)calloc(n + 1, 1); char* w = b; *w++ = 'M'; for (size_t i = 0; i <= re.re_nsub && i < 10; i++) { if (i) *w++ = 1; if (m[i].rm_so >= 0) { memcpy(w, s + m[i].rm_so, m[i].rm_eo - m[i].rm_so); w += m[i].rm_eo - m[i].rm_so; } } regfree(&re); return b; }"
+    fn umask_c(m: i32) -> i32 = "{ mode_t old = umask(m < 0 ? 0 : m); if (m < 0) umask(old); return old; }"
+    fn rlimit_c(res: i32, hard: i32) -> int = "{ struct rlimit r; int w[] = {RLIMIT_CORE, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_MEMLOCK, RLIMIT_RSS, RLIMIT_NOFILE, RLIMIT_STACK, RLIMIT_CPU, RLIMIT_NPROC, RLIMIT_AS}; if (getrlimit((__rlimit_resource_t)w[res], &r) != 0) return -2; rlim_t v = hard ? r.rlim_max : r.rlim_cur; return v == RLIM_INFINITY ? -1 : (long long)v; }"
+    fn setrlimit_c(res: i32, soft: i32, hard: i32, v: int) -> i32 = "{ struct rlimit r; int w[] = {RLIMIT_CORE, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_MEMLOCK, RLIMIT_RSS, RLIMIT_NOFILE, RLIMIT_STACK, RLIMIT_CPU, RLIMIT_NPROC, RLIMIT_AS}; if (getrlimit((__rlimit_resource_t)w[res], &r) != 0) return 0; rlim_t x = v < 0 ? RLIM_INFINITY : (rlim_t)v; if (soft) r.rlim_cur = x; if (hard) r.rlim_max = x; return setrlimit((__rlimit_resource_t)w[res], &r) == 0; }"
+    fn fork_c() -> i32 = "fork()"
+    fn exit_c(code: i32) = "_exit(code)"
+    fn execvp_c(argv: ptr) -> i32 = "{ char** a = (char**)argv; execvp(a[0], a); return errno; }"
+    fn wait_c(pid: i32, nohang: i32) -> i32 = "{ int st = 0; pid_t r; do { r = waitpid(pid, &st, WUNTRACED | (nohang ? WNOHANG : 0)); } while (r < 0 && errno == EINTR); if (r == 0) return -2; if (r < 0) return -1; if (WIFSTOPPED(st)) return 1000 + WSTOPSIG(st); if (WIFSIGNALED(st)) return 128 + WTERMSIG(st); return WEXITSTATUS(st); }"
+    fn pipe_c() -> int = "{ int p[2]; if (pipe(p) < 0) return -1; int a = fcntl(p[0], F_DUPFD, 10); int b = fcntl(p[1], F_DUPFD, 10); close(p[0]); close(p[1]); return (long long)a * 65536 + b; }"
+    fn open_c(path: string, mode: i32) -> i32 = "open(path, mode == 0 ? O_RDONLY : (O_WRONLY | O_CREAT | (mode == 1 ? O_TRUNC : O_APPEND)), 0666)"
+    fn dup_high_c(fd: i32) -> i32 = "fcntl(fd, F_DUPFD_CLOEXEC, 10)"
+    fn dup2_c(a: i32, b: i32) -> i32 = "dup2(a, b)"
+    fn close_c(fd: i32) -> i32 = "close(fd)"
+    fn memfile_c(body: string) -> i32 = "{ char t[] = \"/tmp/hsh.XXXXXX\"; int fd = mkstemp(t); if (fd < 0) return -1; unlink(t); size_t n = strlen(body); size_t o = 0; while (o < n) { ssize_t w = write(fd, body + o, n - o); if (w <= 0) break; o += w; } lseek(fd, 0, SEEK_SET); return fd; }"
+    fn write_c(fd: i32, s: string) = "{ size_t n = strlen(s), o = 0; fflush(NULL); while (o < n) { ssize_t w = write(fd, s + o, n - o); if (w <= 0) break; o += w; } }"
+    fn read_all_c(fd: i32) -> string = "{ static char* b = 0; static size_t cap = 0; size_t n = 0; for (;;) { if (n + 4097 > cap) { cap = cap * 2 + 8192; b = (char*)realloc(b, cap); } ssize_t r = read(fd, b + n, 4096); if (r < 0 && errno == EINTR) continue; if (r <= 0) break; n += r; } b[n] = 0; return b; }"
+    fn read_byte_c(fd: i32) -> i32 = "{ unsigned char c; ssize_t r; do { r = read(fd, &c, 1); } while (r < 0 && errno == EINTR); return r == 1 ? c : -1; }"
+    fn ready_c(fd: i32, ms: i32) -> i32 = "{ struct pollfd p; p.fd = fd; p.events = POLLIN; p.revents = 0; return poll(&p, 1, ms) > 0 ? 1 : 0; }"
+    fn chr_c(c: i32) -> string = "{ static char b[2]; b[0] = (char)c; b[1] = 0; return b; }"
+    fn ord_c(s: string, i: int) -> i32 = "(unsigned char)s[i]"
+
+    fn isatty_c(fd: i32) -> i32 = "isatty(fd)"
+    fn getpid_c() -> i32 = "getpid()"
+    fn getpgrp_c() -> i32 = "getpgrp()"
+    fn setpgid_c(pid: i32, pg: i32) -> i32 = "setpgid(pid, pg)"
+    fn tcsetpgrp_c(pg: i32) -> i32 = "tcsetpgrp(0, pg)"
+    fn kill_c(pid: i32, sig: i32) -> i32 = "kill(pid, sig)"
+    fn sigset_c(sig: i32, ign: i32) = "signal(sig, ign ? SIG_IGN : SIG_DFL)"
+    fn sigblock_c(sig: i32) = "{ sigset_t s; sigemptyset(&s); sigaddset(&s, sig); sigprocmask(SIG_BLOCK, &s, 0); }"
+    fn sigreset_c() = "{ int l[] = {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGTERM, SIGHUP, SIGPIPE}; for (int i = 0; i < 8; i++) signal(l[i], SIG_DFL); sigset_t s; sigemptyset(&s); sigprocmask(SIG_SETMASK, &s, 0); }"
+    fn sigtake_c(sig: i32) -> i32 = "{ sigset_t p; sigpending(&p); if (!sigismember(&p, sig)) return 0; sigset_t s; sigemptyset(&s); sigaddset(&s, sig); int got = 0; sigwait(&s, &got); return 1; }"
+
+    fn tty_save_c() -> ptr = "{ struct termios* t = (struct termios*)calloc(1, sizeof(struct termios)); tcgetattr(0, t); return (void*)t; }"
+    fn tty_restore_c(p: ptr) = "tcsetattr(0, TCSADRAIN, (struct termios*)p)"
+    fn tty_raw_c(p: ptr) = "{ struct termios r = *(struct termios*)p; r.c_iflag &= ~(IXON | ICRNL | INLCR); r.c_lflag &= ~(ICANON | ECHO | ISIG | IEXTEN); r.c_cc[VMIN] = 1; r.c_cc[VTIME] = 0; tcsetattr(0, TCSADRAIN, &r); }"
+    fn cols_c() -> i32 = "{ struct winsize w; if (ioctl(1, TIOCGWINSZ, &w) < 0 || w.ws_col == 0) return 80; return w.ws_col; }"
+
+    fn chdir_c(p: string) -> i32 = "chdir(p)"
+    fn getcwd_c() -> string = "{ static char b[4096]; return getcwd(b, sizeof b) ? b : \"\"; }"
+    fn setenv_c(n: string, v: string) -> i32 = "setenv(n, v, 1)"
+    fn unsetenv_c(n: string) -> i32 = "unsetenv(n)"
+    fn getenv_c(n: string) -> string = "getenv(n) ? getenv(n) : \"\""
+    fn hasenv_c(n: string) -> i32 = "getenv(n) != 0"
+    fn isdir_c(p: string) -> i32 = "{ struct stat s; return stat(p, &s) == 0 && S_ISDIR(s.st_mode); }"
+    fn isfile_c(p: string) -> i32 = "{ struct stat s; return stat(p, &s) == 0 && S_ISREG(s.st_mode); }"
+    fn isexec_c(p: string) -> i32 = "{ struct stat s; return stat(p, &s) == 0 && S_ISREG(s.st_mode) && access(p, X_OK) == 0; }"
+    fn fnmatch_c(pat: string, s: string) -> i32 = "fnmatch(pat, s, 0) == 0"
+    fn glob_c(pat: string, mark: i32) -> string = "{ static char* b = 0; glob_t g; free(b); b = 0; if (glob(pat, mark ? GLOB_MARK : 0, 0, &g) != 0) { b = strdup(\"\"); return b; } size_t n = 1; for (size_t i = 0; i < g.gl_pathc; i++) n += strlen(g.gl_pathv[i]) + 1; b = (char*)calloc(n, 1); char* w = b; for (size_t i = 0; i < g.gl_pathc; i++) { if (i) *w++ = 1; size_t l = strlen(g.gl_pathv[i]); memcpy(w, g.gl_pathv[i], l); w += l; } globfree(&g); return b; }"
+end
+
+pub fn flush() is flush_c() end
+pub fn fork() -> int is
+    flush_c()
+    return fork_c()
+end
+pub fn exit_now(code: int) is
+    flush_c()
+    exit_c(code)
+end
+
+;; Zastępuje proces programem. Wraca tylko przy błędzie (errno).
+pub fn exec(args: [string]) -> int is
+    let n: int = args.len()
+    let argv: int = cffi::alloc((n + 1) * 8)
+    let mut i: int = 0
+    while i < n is
+        cffi::write_i64(argv + i * 8, cffi::cstr(args[i]))
+        i += 1
+    end
+    flush_c()
+    return execvp_c(argv)
+end
+
+pub fn wait(pid: int, nohang: bool) -> int is
+    let mut f: int = 0
+    if nohang is f = 1 end
+    return wait_c(pid, f)
+end
+pub fn pipe() -> (int, int) is
+    let v: int = pipe_c()
+    return (v / 65536, v % 65536)
+end
+pub fn open_read(p: string) -> int is return open_c(p, 0) end
+pub fn open_write(p: string, append: bool) -> int is
+    if append is return open_c(p, 2) end
+    return open_c(p, 1)
+end
+pub fn dup_high(fd: int) -> int is return dup_high_c(fd) end
+pub fn dup2(a: int, b: int) -> int is
+    flush_c()
+    return dup2_c(a, b)
+end
+pub fn close(fd: int) is
+    flush_c()
+    close_c(fd)
+end
+pub fn memfile(body: string) -> int is return memfile_c(body) end
+pub fn out(s: string) is write_c(1, s) end
+pub fn err_line(s: string) is write_c(2, s + "\n") end
+pub fn read_all(fd: int) -> string is return read_all_c(fd) end
+pub fn read_byte(fd: int) -> int is return read_byte_c(fd) end
+pub fn ready(fd: int, ms: int) -> bool is return ready_c(fd, ms) == 1 end
+pub fn chr(c: int) -> string is return chr_c(c) end
+pub fn ord(s: string, i: int) -> int is return ord_c(s, i) end
+
+pub fn isatty(fd: int) -> bool is return isatty_c(fd) == 1 end
+pub fn getpid() -> int is return getpid_c() end
+pub fn getpgrp() -> int is return getpgrp_c() end
+pub fn setpgid(pid: int, pg: int) is setpgid_c(pid, pg) end
+pub fn give_terminal(pg: int) is tcsetpgrp_c(pg) end
+pub fn kill(pid: int, sig: int) -> bool is return kill_c(pid, sig) == 0 end
+pub fn ignore_signal(sig: int) is sigset_c(sig, 1) end
+pub fn block_signal(sig: int) is sigblock_c(sig) end
+pub fn reset_signals() is sigreset_c() end
+pub fn take_signal(sig: int) -> bool is return sigtake_c(sig) == 1 end
+
+pub fn tty_save() -> int is return tty_save_c() end
+pub fn tty_restore(p: int) is tty_restore_c(p) end
+pub fn tty_raw(p: int) is tty_raw_c(p) end
+pub fn cols() -> int is return cols_c() end
+
+pub fn chdir(p: string) -> bool is return chdir_c(p) == 0 end
+pub fn cwd() -> string is return getcwd_c() end
+pub fn setenv(n: string, v: string) is setenv_c(n, v) end
+pub fn unsetenv(n: string) is unsetenv_c(n) end
+pub fn getenv(n: string) -> string is return getenv_c(n) end
+pub fn hasenv(n: string) -> bool is return hasenv_c(n) == 1 end
+pub fn is_dir(p: string) -> bool is return isdir_c(p) == 1 end
+pub fn is_file(p: string) -> bool is return isfile_c(p) == 1 end
+pub fn is_exec(p: string) -> bool is return isexec_c(p) == 1 end
+pub fn fnmatch(pat: string, s: string) -> bool is return fnmatch_c(pat, s) == 1 end
+
+pub fn glob(pat: string, mark_dirs: bool) -> [string] is
+    let mut m: int = 0
+    if mark_dirs is m = 1 end
+    let joined: string = glob_c(pat, m)
+    if joined == "" is
+        let none: [string] = []
+        return none
+    end
+    return joined.split(chr_c(1))
+end
+
+pub fn test_file(op: string, p: string) -> bool is return testfile_c(ord(op, 0), p) == 1 end
+pub fn newer(a: string, b: string) -> bool is return newer_c(a, b) == 1 end
+pub fn compare(a: string, b: string) -> int is return strcmp_c(a, b) end
+;; (pasuje, grupy, błąd wzorca)
+pub fn regex(pat: string, s: string) -> (bool, [string], bool) is
+    let r: string = regex_c(pat, s)
+    let none: [string] = []
+    if r == "E" is return (false, none, true) end
+    if r == "" is return (false, none, false) end
+    return (true, r[1..r.len()].split(chr_c(1)), false)
+end
+;; m < 0: tylko odczyt
+pub fn umask(m: int) -> int is return umask_c(m) end
+pub fn rlimit(res: int, hard: bool) -> int is
+    let mut h: int = 0
+    if hard is h = 1 end
+    return rlimit_c(res, h)
+end
+pub fn set_rlimit(res: int, soft: bool, hard: bool, v: int) -> bool is
+    let mut s: int = 0
+    let mut h: int = 0
+    if soft is s = 1 end
+    if hard is h = 1 end
+    return setrlimit_c(res, s, h, v) == 1
+end
+
+pub fn hist_append(path: string, line: string) is hist_append_c(path, line) end
+pub fn hist_trim(path: string, keep: int) is hist_trim_c(path, keep) end
+pub fn rename(a: string, b: string) -> bool is return rename_c(a, b) == 0 end
+pub fn cloexec(fd: int) is cloexec_c(fd) end
+pub fn alarm(seconds: int) is alarm_c(seconds) end
+pub fn read_chunk(fd: int) -> string is return chunk_c(fd) end
+pub fn now_ms() -> int is return now_ms_c() end
