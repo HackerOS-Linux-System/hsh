@@ -1,0 +1,996 @@
+using: 2027
+;; hsh :: builtins
+
+mod sys
+mod state
+mod arith
+mod parse
+mod run
+mod history
+mod security
+mod smarthints
+mod theme
+mod docs
+mod settings
+
+pub fn names() -> [string] is
+    return ["cd", "pwd", "exit", "export", "unset", "readonly", "declare", "typeset", "local",
+            "alias", "unalias", "set", "shift", "read", "eval", "source", ".", "exec", "return",
+            "break", "continue", "trap", "jobs", "fg", "bg", "kill", "wait", "which", "type",
+            "command", "true", "false", ":", "theme", "settings", "history", "help", "pushd",
+            "popd", "dirs", "hsh-audit", "hsh-version", "stop", "umask", "ulimit", "getopts"]
+end
+
+pub fn is_builtin(n: string) -> bool is
+    return state::find(names(), n) >= 0
+end
+
+pub fn find_in_path(sh: &mut state::Shell, name: string) -> string is
+    if name.contains("/") is
+        if sys::is_exec(name) is return name end
+        return ""
+    end
+    let dirs: [string] = state::get(sh, "PATH").split(":")
+    let mut i: int = 0
+    while i < dirs.len() is
+        let p: string = dirs[i] + "/" + name
+        if dirs[i] != "" && sys::is_exec(p) is return p end
+        i += 1
+    end
+    return ""
+end
+
+;; podpowiedź przy literówce (tylko interaktywnie)
+pub fn hint(sh: &mut state::Shell, name: string) -> string is
+    if state::find(["gti", "sl", "grpe"], name) >= 0 is
+        if name == "gti" is return " (czy chodziło o `git`?)" end
+        if name == "sl" is return " (czy chodziło o `ls`?)" end
+        return " (czy chodziło o `grep`?)"
+    end
+    let all: [string] = names()
+    let mut i: int = 0
+    while i < all.len() is
+        if all[i].len() > 2 && smarthints::levenshtein(name, all[i]) == 1 is return " (czy chodziło o `" + all[i] + "`?)" end
+        i += 1
+    end
+    let dirs: [string] = state::get(sh, "PATH").split(":")
+    i = 0
+    while i < dirs.len() && name.len() > 2 is
+        let files: [string] = sys::glob(dirs[i] + "/*", false)
+        let mut j: int = 0
+        while j < files.len() is
+            let parts: [string] = files[j].split("/")
+            let f: string = parts[parts.len() - 1]
+            if f.len() > 2 && f.len() + 1 >= name.len() && f.len() <= name.len() + 1 && smarthints::levenshtein(name, f) == 1 is
+                return " (czy chodziło o `" + f + "`?)"
+            end
+            j += 1
+        end
+        i += 1
+    end
+    return ""
+end
+
+fn say(s: string) is
+    sys::out(s + "\n")
+end
+
+fn complain(sh: &mut state::Shell, msg: string, code: int) is
+    sys::err_line("hsh: " + msg)
+    sh.status = code
+end
+
+fn quote(s: string) -> string is
+    return "'" + s.replace("'", "'\\''") + "'"
+end
+
+fn num_arg(argv: [string], at: int, fallback: int) -> int is
+    if at >= argv.len() || !state::is_number(argv[at]) is return fallback end
+    return argv[at].parse_int()
+end
+
+fn cd(sh: &mut state::Shell, argv: [string]) is
+    let mut target: string = state::get(sh, "HOME")
+    if argv.len() > 1 is target = argv[1] end
+    let mut echo_it: bool = false
+    if target == "-" is
+        if sh.last_dir == "" is
+            complain(sh, "cd: brak OLDPWD", 1)
+            return
+        end
+        target = sh.last_dir
+        echo_it = true
+    end
+    if sh.restricted is
+        complain(sh, "cd: zablokowane w trybie restricted", 1)
+        return
+    end
+    let old: string = sys::cwd()
+    if !sys::chdir(target) is
+        complain(sh, "cd: " + target + ": nie można przejść do katalogu", 1)
+        return
+    end
+    sh.last_dir = old
+    state::export_var(sh, "OLDPWD", old)
+    state::export_var(sh, "PWD", sys::cwd())
+    if echo_it is say(sys::cwd()) end
+    sh.status = 0
+end
+
+fn declare(sh: &mut state::Shell, argv: [string]) is
+    let cmd: string = argv[0]
+    let mut flags: string = ""
+    let mut i: int = 1
+    while i < argv.len() is
+        let mut a: string = argv[i]
+        i += 1
+        if a.starts_with("-") is
+            flags = flags + a[1..a.len()]
+            continue
+        end
+        let raw_array: bool = a.starts_with(sys::chr(2))
+        if raw_array is a = a[1..a.len()] end
+        let eq: int = a.index_of("=")
+        let mut name: string = a
+        let mut val: string = ""
+        if eq >= 0 is
+            name = a[0..eq]
+            val = a[eq + 1..a.len()]
+        end
+        let mut base: string = name
+        if base.ends_with("+") is base = base[0..base.len() - 1] end
+        if !state::is_name(base) is
+            complain(sh, cmd + ": zła nazwa: " + name, 1)
+            continue
+        end
+        let scoped: bool = (cmd == "local" || cmd == "declare" || cmd == "typeset") && sh.calls > 0 && !flags.contains("g")
+        if scoped is
+            let at: int = state::find_array(sh, base)
+            sh.lnames.push(base)
+            sh.lvals.push(state::get(sh, base))
+            if at >= 0 is
+                let old: state::ShArr = sh.arrays[at]
+                sh.larrays.push(state::ShArr { name: base, assoc: old.assoc, keys: state::copy_list(old.keys), vals: state::copy_list(old.vals) })
+                sh.lhad.push("a")
+            elsif state::has_var(sh, base) is
+                sh.lhad.push("1")
+            else is
+                sh.lhad.push("")
+            end
+            ;; `local x` bez wartości zaczyna od pustej
+            if eq < 0 is state::unset(sh, base) end
+        end
+        if flags.contains("A") || flags.contains("a") is
+            if state::find_array(sh, base) < 0 || scoped is state::new_array(sh, base, flags.contains("A")) end
+        end
+        if raw_array is
+            run::assign_word(sh, a)
+        elsif cmd == "export" || flags.contains("x") is
+            if eq < 0 is val = state::get(sh, base) end
+            state::export_var(sh, base, val)
+        elsif eq >= 0 is
+            state::set(sh, base, val)
+        end
+        if cmd == "readonly" || flags.contains("r") is sh.ro.push(base) end
+    end
+end
+
+fn getopts(sh: &mut state::Shell, argv: [string]) is
+    if argv.len() < 3 is
+        complain(sh, "getopts: użycie: getopts opcje nazwa [arg...]", 2)
+        return
+    end
+    let mut spec: string = argv[1]
+    let var: string = argv[2]
+    let mut list: [string] = sh.args
+    if argv.len() > 3 is
+        let mut rest: [string] = []
+        let mut i: int = 3
+        while i < argv.len() is
+            rest.push(argv[i])
+            i += 1
+        end
+        list = rest
+    end
+    let silent: bool = spec.starts_with(":")
+    if silent is spec = spec[1..spec.len()] end
+    let mut ind: int = 1
+    let cur: string = state::get(sh, "OPTIND")
+    if state::is_number(cur) is ind = cur.parse_int() end
+    if ind != sh.optind_seen is sh.optpos = 0 end
+    if ind < 1 is ind = 1 end
+    state::unset(sh, "OPTARG")
+
+    let mut done: bool = ind > list.len()
+    if !done && sh.optpos == 0 is
+        let w: string = list[ind - 1]
+        if w == "--" is
+            ind += 1
+            done = true
+        elsif !w.starts_with("-") || w.len() < 2 is
+            done = true
+        else is
+            sh.optpos = 1
+        end
+    end
+    if done is
+        state::set(sh, "OPTIND", to_string(ind))
+        state::set(sh, var, "?")
+        sh.optind_seen = ind
+        sh.optpos = 0
+        sh.status = 1
+        return
+    end
+    let w: string = list[ind - 1]
+    let opt: string = w[sh.optpos..sh.optpos + 1]
+    sh.optpos += 1
+    let last: bool = sh.optpos >= w.len()
+    let at: int = spec.index_of(opt)
+    let takes: bool = at >= 0 && at + 1 < spec.len() && spec[at + 1..at + 2] == ":"
+    let mut name: string = opt
+    if opt == ":" || at < 0 is
+        name = "?"
+        if silent is state::set(sh, "OPTARG", opt) else is sys::err_line("hsh: getopts: nieznana opcja -" + opt) end
+    elsif takes is
+        if !last is
+            state::set(sh, "OPTARG", w[sh.optpos..w.len()])
+        elsif ind < list.len() is
+            state::set(sh, "OPTARG", list[ind])
+            ind += 1
+        else is
+            name = "?"
+            if silent is
+                name = ":"
+                state::set(sh, "OPTARG", opt)
+            else is
+                sys::err_line("hsh: getopts: opcja -" + opt + " wymaga argumentu")
+            end
+        end
+    end
+    if takes || last is
+        ind += 1
+        sh.optpos = 0
+    end
+    state::set(sh, var, name)
+    state::set(sh, "OPTIND", to_string(ind))
+    sh.optind_seen = ind
+    sh.status = 0
+end
+
+fn octal(n: int) -> string is
+    let mut out: string = ""
+    let mut v: int = n
+    let mut i: int = 0
+    while i < 4 is
+        out = to_string(v % 8) + out
+        v = v / 8
+        i += 1
+    end
+    return out
+end
+
+fn umask_cmd(sh: &mut state::Shell, argv: [string]) is
+    if argv.len() < 2 is
+        say(octal(sys::umask(-1)))
+        return
+    end
+    if argv[1] == "-S" is
+        let m: int = sys::umask(-1)
+        let mut parts: [string] = []
+        let who: [string] = ["u", "g", "o"]
+        let mut i: int = 0
+        while i < 3 is
+            let bits: int = 7 - ((m >> (6 - 3 * i)) & 7)
+            let mut p: string = who[i] + "="
+            if bits & 4 != 0 is p = p + "r" end
+            if bits & 2 != 0 is p = p + "w" end
+            if bits & 1 != 0 is p = p + "x" end
+            parts.push(p)
+            i += 1
+        end
+        say(parts.join(","))
+        return
+    end
+    let s: string = argv[1]
+    let mut v: int = 0
+    let mut i: int = 0
+    while i < s.len() is
+        let d: int = sys::ord(s, i) - 48
+        if d < 0 || d > 7 || s.len() > 4 is
+            complain(sh, "umask: podaj tryb ósemkowo, np. 022", 1)
+            return
+        end
+        v = v * 8 + d
+        i += 1
+    end
+    sys::umask(v)
+end
+
+fn ulimit_cmd(sh: &mut state::Shell, argv: [string]) is
+    let letters: string = "cdflmnstuv"
+    let names: [string] = ["core file size (KiB)", "data seg size (KiB)", "file size (KiB)", "max locked memory (KiB)", "max memory size (KiB)", "open files", "stack size (KiB)", "cpu time (s)", "max user processes", "virtual memory (KiB)"]
+    let units: [int] = [1024, 1024, 1024, 1024, 1024, 1, 1024, 1, 1, 1024]
+    let mut soft: bool = false
+    let mut hard: bool = false
+    let mut all: bool = false
+    let mut res: int = 2
+    let mut value: string = ""
+    let mut i: int = 1
+    while i < argv.len() is
+        let a: string = argv[i]
+        i += 1
+        if !a.starts_with("-") is
+            value = a
+            continue
+        end
+        let mut k: int = 1
+        while k < a.len() is
+            let f: string = a[k..k + 1]
+            k += 1
+            if f == "S" is soft = true
+            elsif f == "H" is hard = true
+            elsif f == "a" is all = true
+            elsif letters.contains(f) is res = letters.index_of(f)
+            else is
+                complain(sh, "ulimit: nieznana opcja -" + f, 2)
+                return
+            end
+        end
+    end
+    if all is
+        let mut r: int = 0
+        while r < 10 is
+            let v: int = sys::rlimit(r, hard && !soft)
+            let mut t: string = "unlimited"
+            if v >= 0 is t = to_string(v / units[r]) end
+            say(names[r] + " (-" + letters[r..r + 1] + ")  " + t)
+            r += 1
+        end
+        return
+    end
+    if value == "" is
+        let v: int = sys::rlimit(res, hard && !soft)
+        if v < 0 is say("unlimited") else is say(to_string(v / units[res])) end
+        return
+    end
+    let mut v: int = -1
+    if value == "hard" is v = sys::rlimit(res, true)
+    elsif value == "soft" is v = sys::rlimit(res, false)
+    elsif value != "unlimited" is
+        if !state::is_number(value) is
+            complain(sh, "ulimit: zła wartość " + value, 2)
+            return
+        end
+        v = value.parse_int() * units[res]
+    end
+    let neither: bool = !soft && !hard
+    if !sys::set_rlimit(res, soft || neither, hard || neither, v) is complain(sh, "ulimit: nie można zmienić limitu", 1) end
+end
+
+fn set_options(sh: &mut state::Shell, argv: [string]) is
+    let mut i: int = 1
+    while i < argv.len() is
+        let a: string = argv[i]
+        if a == "--" is
+            let mut rest: [string] = []
+            let mut j: int = i + 1
+            while j < argv.len() is
+                rest.push(argv[j])
+                j += 1
+            end
+            sh.args = rest
+            return
+        end
+        let on: bool = a.starts_with("-")
+        if a == "-o" || a == "+o" is
+            i += 1
+            if i < argv.len() is
+                if argv[i] == "pipefail" is sh.pipefail = on end
+                if argv[i] == "errexit" is sh.errexit = on end
+                if argv[i] == "nounset" is sh.nounset = on end
+                if argv[i] == "xtrace" is sh.xtrace = on end
+                if argv[i] == "vi" is sh.edit_vi = on end
+                if argv[i] == "emacs" is sh.edit_vi = !on end
+            end
+        else is
+            if a.contains("e") is sh.errexit = on end
+            if a.contains("u") is sh.nounset = on end
+            if a.contains("x") is sh.xtrace = on end
+        end
+        i += 1
+    end
+end
+
+fn read_cmd(sh: &mut state::Shell, argv: [string]) is
+    let mut raw: bool = false
+    let mut into: string = ""
+    let mut vars: [string] = []
+    let mut i: int = 1
+    while i < argv.len() is
+        if argv[i] == "-r" is
+            raw = true
+        elsif argv[i] == "-a" && i + 1 < argv.len() is
+            i += 1
+            into = argv[i]
+        elsif argv[i] == "-p" && i + 1 < argv.len() is
+            i += 1
+            sys::out(argv[i])
+        else is
+            vars.push(argv[i])
+        end
+        i += 1
+    end
+    if vars.len() == 0 is vars.push("REPLY") end
+    let mut line: string = ""
+    let mut got_eof: bool = false
+    while true is
+        let b: int = sys::read_byte(0)
+        if b < 0 is
+            got_eof = true
+            break
+        end
+        if b == 10 is break end
+        if b == 92 && !raw is
+            let c: int = sys::read_byte(0)
+            if c >= 0 && c != 10 is line = line + sys::chr(c) end
+        else is
+            line = line + sys::chr(b)
+        end
+    end
+    if into != "" is
+        if state::new_array(sh, into, false) is
+            let parts: [string] = line.replace("\t", " ").split(" ")
+            let mut n: int = 0
+            let mut p: int = 0
+            while p < parts.len() is
+                if parts[p] != "" is
+                    state::set_elem(sh, into, to_string(n), parts[p])
+                    n += 1
+                end
+                p += 1
+            end
+        end
+        if got_eof is sh.status = 1 else is sh.status = 0 end
+        return
+    end
+    let mut j: int = 0
+    while j < vars.len() is
+        line = line.trim()
+        let mut cut: int = -1
+        if j < vars.len() - 1 is
+            let sp: int = line.index_of(" ")
+            let tb: int = line.index_of("\t")
+            cut = sp
+            if tb >= 0 && (sp < 0 || tb < sp) is cut = tb end
+        end
+        if cut < 0 is
+            state::set(sh, vars[j], line)
+            line = ""
+        else is
+            state::set(sh, vars[j], line[0..cut])
+            line = line[cut..line.len()]
+        end
+        j += 1
+    end
+    if got_eof is sh.status = 1 else is sh.status = 0 end
+end
+
+fn signal_name(s: string) -> string is
+    let mut n: string = s.to_upper()
+    if n.starts_with("SIG") is n = n[3..n.len()] end
+    if n == "0" is return "EXIT" end
+    if n == "2" is return "INT" end
+    if n == "15" is return "TERM" end
+    if n == "1" is return "HUP" end
+    return n
+end
+
+fn trap(sh: &mut state::Shell, argv: [string]) is
+    if argv.len() < 2 is
+        let mut i: int = 0
+        while i < sh.traps.len() is
+            say("trap -- " + quote(sh.trapcmds[i]) + " " + sh.traps[i])
+            i += 1
+        end
+        return
+    end
+    let mut start: int = 1
+    if argv[1] == "--" is start = 2 end
+    if start + 1 >= argv.len() is
+        complain(sh, "trap: użycie: trap 'polecenie' SYGNAŁ...", 2)
+        return
+    end
+    let cmd: string = argv[start]
+    let mut i: int = start + 1
+    while i < argv.len() is
+        let name: string = signal_name(argv[i])
+        i += 1
+        let mut num: int = 0
+        if name == "INT" is num = 2
+        elsif name == "TERM" is num = 15
+        elsif name == "HUP" is num = 1
+        elsif name != "EXIT" is
+            complain(sh, "trap: obsługiwane są EXIT, INT, TERM, HUP (nie " + name + ")", 1)
+            continue
+        end
+        let at: int = state::find(sh.traps, name)
+        if cmd == "-" is
+            if at >= 0 is
+                sh.traps = state::without(sh.traps, at)
+                sh.trapcmds = state::without(sh.trapcmds, at)
+            end
+        else is
+            if at >= 0 is
+                sh.trapcmds[at] = cmd
+            else is
+                sh.traps.push(name)
+                sh.trapcmds.push(cmd)
+            end
+            if num > 0 is sys::block_signal(num) end
+        end
+    end
+end
+
+;; ── joby ───────────────────────────────────────────────────────────────────
+
+fn job_state(j: state::Job) -> string is
+    let mut running: bool = false
+    let mut stopped: bool = false
+    let mut i: int = 0
+    while i < j.st.len() is
+        if j.st[i] == -2 is running = true end
+        if j.st[i] >= 1000 is stopped = true end
+        i += 1
+    end
+    if stopped is return "Zatrzymany" end
+    if running is return "Działa" end
+    return "Zakończony"
+end
+
+;; aktualizuje statusy bez blokowania; zakończone zgłasza i usuwa
+pub fn reap(sh: &mut state::Shell, report: bool) is
+    let mut keep: [state::Job] = []
+    let mut i: int = 0
+    while i < sh.jobs.len() is
+        let mut j: state::Job = sh.jobs[i]
+        let mut k: int = 0
+        while k < j.pids.len() is
+            if j.st[k] == -2 || j.st[k] >= 1000 is
+                let r: int = sys::wait(j.pids[k], true)
+                if r >= 0 is j.st[k] = r end
+            end
+            k += 1
+        end
+        if job_state(j) == "Zakończony" is
+            if report is sys::err_line("[" + to_string(j.id) + "]  Zakończony  " + j.cmd) end
+        else is
+            keep.push(j)
+        end
+        i += 1
+    end
+    sh.jobs = keep
+end
+
+fn job_index(sh: &mut state::Shell, spec: string) -> int is
+    if sh.jobs.len() == 0 is return -1 end
+    if spec == "" || spec == "%%" || spec == "%+" is return sh.jobs.len() - 1 end
+    let mut s: string = spec
+    if s.starts_with("%") is s = s[1..s.len()] end
+    if !state::is_number(s) is return -1 end
+    let mut i: int = 0
+    while i < sh.jobs.len() is
+        if sh.jobs[i].id == s.parse_int() is return i end
+        i += 1
+    end
+    return -1
+end
+
+fn remove_job(sh: &mut state::Shell, at: int) is
+    let mut keep: [state::Job] = []
+    let mut i: int = 0
+    while i < sh.jobs.len() is
+        if i != at is keep.push(sh.jobs[i]) end
+        i += 1
+    end
+    sh.jobs = keep
+end
+
+fn resume(sh: &mut state::Shell, argv: [string], foreground: bool) is
+    let mut spec: string = ""
+    if argv.len() > 1 is spec = argv[1] end
+    let at: int = job_index(sh, spec)
+    if at < 0 || !sh.jc is
+        complain(sh, argv[0] + ": brak takiego zadania lub brak job control", 1)
+        return
+    end
+    let mut j: state::Job = sh.jobs[at]
+    let mut k: int = 0
+    while k < j.st.len() is
+        if j.st[k] >= 1000 is j.st[k] = -2 end
+        k += 1
+    end
+    if !foreground is
+        sh.jobs[at] = j
+        sys::kill(0 - j.pgid, 18)
+        sys::err_line("[" + to_string(j.id) + "] " + j.cmd + " &")
+        sh.status = 0
+        return
+    end
+    sys::err_line(j.cmd)
+    remove_job(sh, at)
+    sys::give_terminal(j.pgid)
+    sys::kill(0 - j.pgid, 18)
+    let mut left: [int] = []
+    let mut m: int = 0
+    while m < j.pids.len() is
+        if j.st[m] == -2 is left.push(j.pids[m]) end
+        m += 1
+    end
+    if left.len() == 0 is
+        sys::give_terminal(sys::getpgrp())
+        return
+    end
+    run::wait_foreground(sh, j.pgid, left, j.cmd)
+end
+
+fn kill_cmd(sh: &mut state::Shell, argv: [string]) is
+    let mut sig: int = 15
+    let mut i: int = 1
+    if i < argv.len() && argv[i].starts_with("-") is
+        let s: string = signal_name(argv[i][1..argv[i].len()])
+        if state::is_number(s) is sig = s.parse_int()
+        elsif s == "INT" is sig = 2
+        elsif s == "TERM" is sig = 15
+        elsif s == "HUP" is sig = 1
+        elsif s == "KILL" is sig = 9
+        elsif s == "STOP" is sig = 19
+        elsif s == "CONT" is sig = 18
+        else is
+            complain(sh, "kill: nieznany sygnał " + s, 1)
+            return
+        end
+        i += 1
+    end
+    if i >= argv.len() is
+        complain(sh, "kill: użycie: kill [-SYG] pid|%n", 2)
+        return
+    end
+    sh.status = 0
+    while i < argv.len() is
+        let t: string = argv[i]
+        i += 1
+        if t.starts_with("%") is
+            let at: int = job_index(sh, t)
+            if at < 0 is
+                complain(sh, "kill: " + t + ": brak zadania", 1)
+            else is
+                let j: state::Job = sh.jobs[at]
+                if sh.jc is
+                    sys::kill(0 - j.pgid, sig)
+                    if sig == 15 || sig == 1 is sys::kill(0 - j.pgid, 18) end
+                else is
+                    sys::kill(j.pids[0], sig)
+                end
+            end
+        elsif state::is_number(t) is
+            if !sys::kill(t.parse_int(), sig) is complain(sh, "kill: " + t + ": nie udało się", 1) end
+        else is
+            complain(sh, "kill: zły argument " + t, 1)
+        end
+    end
+end
+
+fn wait_cmd(sh: &mut state::Shell, argv: [string]) is
+    sh.status = 0
+    let mut keep: [state::Job] = []
+    let mut i: int = 0
+    while i < sh.jobs.len() is
+        let mut j: state::Job = sh.jobs[i]
+        let mut wanted: bool = argv.len() < 2
+        if argv.len() > 1 is
+            wanted = argv[1] == to_string(j.pids[0]) || argv[1] == "%" + to_string(j.id)
+        end
+        if wanted && job_state(j) != "Zatrzymany" is
+            let mut k: int = 0
+            while k < j.pids.len() is
+                let mut r: int = j.st[k]
+                if r == -2 is r = sys::wait(j.pids[k], false) end
+                if argv.len() > 1 is sh.status = r end
+                k += 1
+            end
+        else is
+            keep.push(j)
+        end
+        i += 1
+    end
+    sh.jobs = keep
+end
+
+fn describe_name(sh: &mut state::Shell, n: string, brief: bool) is
+    let a: int = state::find(sh.anames, n)
+    if a >= 0 && !brief is
+        say(n + " jest aliasem na " + quote(sh.avals[a]))
+        return
+    end
+    if state::find_func(sh, n) >= 0 || is_builtin(n) is
+        if brief is say(n)
+        elsif is_builtin(n) is say(n + " jest poleceniem wbudowanym hsh")
+        else is say(n + " jest funkcją") end
+        return
+    end
+    let p: string = find_in_path(sh, n)
+    if p == "" is
+        sh.status = 1
+        if !brief is sys::err_line("hsh: " + n + ": nie znaleziono") end
+    elsif brief is
+        say(p)
+    else is
+        say(n + " to " + p)
+    end
+end
+
+fn source_file(sh: &mut state::Shell, argv: [string]) is
+    if argv.len() < 2 is
+        complain(sh, "source: podaj plik", 2)
+        return
+    end
+    if sh.restricted && argv[1].contains("/") is
+        complain(sh, "source: `/` zablokowane w trybie restricted", 1)
+        return
+    end
+    if !sys::is_file(argv[1]) is
+        complain(sh, argv[1] + ": nie znaleziono pliku", 1)
+        return
+    end
+    let fd: int = sys::open_read(argv[1])
+    let text: string = sys::read_all(fd)
+    sys::close(fd)
+    let old: [string] = sh.args
+    if argv.len() > 2 is
+        let mut rest: [string] = []
+        let mut i: int = 2
+        while i < argv.len() is
+            rest.push(argv[i])
+            i += 1
+        end
+        sh.args = rest
+    end
+    sh.calls += 1
+    sh.status = 0
+    run::run_source(sh, text)
+    sh.calls -= 1
+    sh.ret = false
+    sh.args = old
+end
+
+pub fn run_builtin(sh: &mut state::Shell, argv: [string]) is
+    let c: string = argv[0]
+    let before: int = sh.status
+    sh.status = 0
+    if c == "cd" is
+        cd(sh, argv)
+    elsif c == "pwd" is
+        say(sys::cwd())
+    elsif c == "true" || c == ":" is
+        sh.status = 0
+    elsif c == "false" is
+        sh.status = 1
+    elsif c == "exit" is
+        sh.status = num_arg(argv, 1, before) % 256
+        sh.running = false
+    elsif c == "return" is
+        if sh.calls == 0 is
+            complain(sh, "return: tylko w funkcji lub `source`", 1)
+        else is
+            sh.status = num_arg(argv, 1, before) % 256
+            sh.ret = true
+        end
+    elsif c == "break" || c == "continue" is
+        let mut n: int = num_arg(argv, 1, 1)
+        if n > sh.loops is n = sh.loops end
+        if n > 0 is
+            if c == "break" is sh.brk = n else is sh.cont = n end
+        end
+    elsif c == "export" || c == "readonly" || c == "declare" || c == "typeset" || c == "local" is
+        declare(sh, argv)
+    elsif c == "unset" is
+        let mut i: int = 1
+        while i < argv.len() is
+            let t: string = argv[i]
+            let br: int = t.index_of("[")
+            if br > 0 && t.ends_with("]") is
+                let base: string = t[0..br]
+                let mut key: string = t[br + 1..t.len() - 1]
+                let at: int = state::find_array(sh, base)
+                if at >= 0 && !sh.arrays[at].assoc is
+                    let (v, _e) = arith::eval(sh, key)
+                    key = to_string(v)
+                end
+                state::unset_elem(sh, base, key)
+            else is
+                state::unset(sh, t)
+            end
+            i += 1
+        end
+    elsif c == "set" is
+        set_options(sh, argv)
+    elsif c == "shift" is
+        let n: int = num_arg(argv, 1, 1)
+        if n < 0 || n > sh.args.len() is
+            sh.status = 1
+        else is
+            let mut rest: [string] = []
+            let mut i: int = n
+            while i < sh.args.len() is
+                rest.push(sh.args[i])
+                i += 1
+            end
+            sh.args = rest
+        end
+    elsif c == "alias" is
+        if argv.len() == 1 is
+            let mut i: int = 0
+            while i < sh.anames.len() is
+                say("alias " + sh.anames[i] + "=" + quote(sh.avals[i]))
+                i += 1
+            end
+        end
+        let mut i: int = 1
+        while i < argv.len() is
+            let eq: int = argv[i].index_of("=")
+            if eq > 0 is state::set_alias(sh, argv[i][0..eq], argv[i][eq + 1..argv[i].len()])
+            else is describe_name(sh, argv[i], false) end
+            i += 1
+        end
+    elsif c == "unalias" is
+        let mut i: int = 1
+        while i < argv.len() is
+            let at: int = state::find(sh.anames, argv[i])
+            if at >= 0 is
+                sh.anames = state::without(sh.anames, at)
+                sh.avals = state::without(sh.avals, at)
+            end
+            i += 1
+        end
+    elsif c == "read" is
+        read_cmd(sh, argv)
+    elsif c == "eval" is
+        let mut rest: [string] = []
+        let mut i: int = 1
+        while i < argv.len() is
+            rest.push(argv[i])
+            i += 1
+        end
+        run::run_source(sh, rest.join(" "))
+    elsif c == "source" || c == "." is
+        source_file(sh, argv)
+    elsif c == "trap" is
+        trap(sh, argv)
+    elsif c == "jobs" is
+        reap(sh, false)
+        let mut i: int = 0
+        while i < sh.jobs.len() is
+            let j: state::Job = sh.jobs[i]
+            say("[" + to_string(j.id) + "]  " + job_state(j) + "  " + j.cmd)
+            i += 1
+        end
+    elsif c == "fg" || c == "bg" is
+        resume(sh, argv, c == "fg")
+    elsif c == "stop" is
+        let mut q: [string] = ["kill", "-STOP"]
+        let mut i: int = 1
+        while i < argv.len() is
+            q.push(argv[i])
+            i += 1
+        end
+        kill_cmd(sh, q)
+    elsif c == "getopts" is
+        getopts(sh, argv)
+    elsif c == "umask" is
+        umask_cmd(sh, argv)
+    elsif c == "ulimit" is
+        ulimit_cmd(sh, argv)
+    elsif c == "kill" is
+        kill_cmd(sh, argv)
+    elsif c == "wait" is
+        wait_cmd(sh, argv)
+    elsif c == "which" || c == "type" || c == "command" is
+        if c == "command" && argv.len() > 1 && argv[1] != "-v" is
+            ;; `command X` uruchamia X z pominięciem funkcji i aliasów
+            let mut q: [string] = []
+            let mut i: int = 1
+            while i < argv.len() is
+                q.push(quote(argv[i]))
+                i += 1
+            end
+            if is_builtin(argv[1]) is
+                let mut rest: [string] = []
+                let mut k: int = 1
+                while k < argv.len() is
+                    rest.push(argv[k])
+                    k += 1
+                end
+                run_builtin(sh, rest)
+            else is
+                let p: string = find_in_path(sh, argv[1])
+                if p == "" is complain(sh, argv[1] + ": nie znaleziono", 127) else is
+                    q[0] = quote(p)
+                    run::run_source(sh, q.join(" "))
+                end
+            end
+        else is
+            let mut i: int = 1
+            if c == "command" is i = 2 end
+            while i < argv.len() is
+                describe_name(sh, argv[i], c == "command" || c == "which")
+                i += 1
+            end
+        end
+    elsif c == "theme" is
+        if argv.len() < 2 is
+            say("bieżący motyw: " + sh.theme_name)
+            say("dostępne: " + theme::theme_names().join(", "))
+        elsif state::find(theme::theme_names(), argv[1]) >= 0 is
+            sh.theme_name = argv[1]
+        else is
+            complain(sh, "theme: nieznany motyw " + argv[1], 1)
+        end
+    elsif c == "settings" is
+        settings::settings_render_theme_menu()
+        sys::out("> ")
+        read_cmd(sh, ["read", "-r", "HSH_CHOICE"])
+        let choice: string = settings::settings_parse_theme_choice(state::get(sh, "HSH_CHOICE"))
+        state::unset(sh, "HSH_CHOICE")
+        sh.status = 0
+        if choice != "" is
+            sh.theme_name = choice
+            say("Motyw ustawiony na: " + choice)
+        end
+    elsif c == "history" is
+        if sh.history_path != "" is
+            history::print_all(sh.history_path)
+            sys::flush()
+        end
+    elsif c == "help" is
+        if argv.len() > 1 is docs::docs_show(argv[1]) else is
+            say("Wbudowane: " + names().join(" "))
+            say("Tematy: help " + docs::docs_topics().join(" | "))
+        end
+        sys::flush()
+    elsif c == "pushd" is
+        let old: string = sys::cwd()
+        if argv.len() < 2 is
+            complain(sh, "pushd: podaj katalog", 1)
+        else is
+            cd(sh, ["cd", argv[1]])
+            if sh.status == 0 is
+                sh.dirstack.push(old)
+                say(sys::cwd())
+            end
+        end
+    elsif c == "popd" is
+        if sh.dirstack.len() == 0 is
+            complain(sh, "popd: stos katalogów jest pusty", 1)
+        else is
+            let top: int = sh.dirstack.len() - 1
+            cd(sh, ["cd", sh.dirstack[top]])
+            sh.dirstack = state::without(sh.dirstack, top)
+            say(sys::cwd())
+        end
+    elsif c == "dirs" is
+        let mut out: [string] = [sys::cwd()]
+        let mut i: int = sh.dirstack.len() - 1
+        while i >= 0 is
+            out.push(sh.dirstack[i])
+            i -= 1
+        end
+        say(out.join(" "))
+    elsif c == "hsh-audit" is
+        let v: security::AuditVerifyResult = security::verify_audit_log(state::get(sh, "HOME"))
+        if v.ok is say("audit log OK (" + to_string(v.count) + " wpisów)")
+        else is complain(sh, "audit log uszkodzony w linii " + to_string(v.broken_at), 1) end
+    elsif c == "hsh-version" is
+        say("hsh 0.8.0 (H# edition 2027)")
+    end
+    sys::flush()
+end
