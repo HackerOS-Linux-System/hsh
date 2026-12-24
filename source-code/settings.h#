@@ -1,3 +1,5 @@
+using: 2027
+
 mod theme
 ;; Returns the chosen theme name, or "" if the user backed out
 ;; (blank/invalid input). `read_line_fn` is the caller's own
@@ -5,15 +7,15 @@ mod theme
 ;; module has no dependency on hprompt itself, it just prints the menu
 ;; and interprets whatever line the caller already read.
 pub fn settings_render_theme_menu() is
-    write("Wybierz motyw:")
+    writeln("Wybierz motyw:")
     let names = theme::theme_names()
     let mut i = 0
     while i < names.len() is
         let cur = i
         i = i + 1
-        write("  " + to_string(cur + 1) + ") " + names[cur])
+        writeln("  " + to_string(cur + 1) + ") " + names[cur])
     end
-    write("Wpisz numer (lub puste, aby anulować):")
+    writeln("Wpisz numer (lub puste, aby anulować):")
 end
 
 pub fn settings_parse_theme_choice(input: string) -> string is
