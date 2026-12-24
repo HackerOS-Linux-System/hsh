@@ -1,0 +1,270 @@
+using: 2027
+;; hsh :: lex — tekst -> tokeny. Słowa zachowują cudzysłowy (rozwija je `run`).
+
+mod sys
+
+pub struct Token is
+    pub kind: string    ;; "word" | "op" | "nl" | "eof"
+    pub text: string
+    pub fd: int         ;; numer fd przed przekierowaniem, -1 = domyślny
+    pub body: string    ;; treść heredoca
+    pub pos: int
+end
+
+pub struct Lexed is
+    pub toks: [Token]
+    pub incomplete: bool
+    pub err: string
+end
+
+fn tok(kind: string, text: string, pos: int) -> Token is
+    return Token { kind: kind, text: text, fd: -1, body: "", pos: pos }
+end
+
+pub fn is_meta(c: string) -> bool is
+    return c == " " || c == "\t" || c == "\n" || c == ";" || c == "&" || c == "|" || c == "<" || c == ">" || c == "(" || c == ")"
+end
+
+;; `i` wskazuje znak otwierający; zwraca indeks ZA zamykającym albo -1.
+pub fn skip_quoted(s: string, i: int) -> int is
+    let n: int = s.len()
+    let q: string = s[i..i + 1]
+    let mut j: int = i + 1
+    while j < n is
+        let c: string = s[j..j + 1]
+        if c == q is return j + 1 end
+        if c == "\\" && q != "'" is
+            j += 2
+        elsif q == "\"" && c == "$" && j + 1 < n is
+            let d: string = s[j + 1..j + 2]
+            if d == "(" || d == sys::chr(123) is
+                let k: int = skip_group(s, j + 1)
+                if k < 0 is return -1 end
+                j = k
+            else is
+                j += 1
+            end
+        else is
+            j += 1
+        end
+    end
+    return -1
+end
+
+;; `i` wskazuje `(` lub klamrę; zwraca indeks ZA parą albo -1.
+pub fn skip_group(s: string, i: int) -> int is
+    let n: int = s.len()
+    let open: string = s[i..i + 1]
+    let mut close: string = ")"
+    if open != "(" is close = sys::chr(125) end
+    let mut depth: int = 0
+    let mut j: int = i
+    while j < n is
+        let c: string = s[j..j + 1]
+        if c == "\\" is
+            j += 2
+        elsif c == "'" || c == "\"" || c == "`" is
+            let k: int = skip_quoted(s, j)
+            if k < 0 is return -1 end
+            j = k
+        else is
+            if c == open is depth += 1 end
+            if c == close is
+                depth -= 1
+                if depth == 0 is return j + 1 end
+            end
+            j += 1
+        end
+    end
+    return -1
+end
+
+fn is_assign_prefix(w: string) -> bool is
+    let mut name: string = w
+    if name.ends_with("+") is name = name[0..name.len() - 1] end
+    if name.len() == 0 is return false end
+    let mut i: int = 0
+    while i < name.len() is
+        let c: int = sys::ord(name, i)
+        let ok: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (i > 0 && c >= 48 && c <= 57)
+        if !ok is return false end
+        i += 1
+    end
+    return true
+end
+
+;; wzorzec po `=~`: nawiasy i `|` należą do słowa
+fn regex_end(s: string, i: int) -> int is
+    let n: int = s.len()
+    let mut j: int = i
+    let mut depth: int = 0
+    while j < n is
+        let c: string = s[j..j + 1]
+        if (c == " " || c == "\t" || c == "\n") && depth == 0 is return j end
+        if c == "\\" is
+            j += 2
+        elsif c == "'" || c == "\"" is
+            let k: int = skip_quoted(s, j)
+            if k < 0 is return -1 end
+            j = k
+        else is
+            if c == "(" is depth += 1 end
+            if c == ")" is depth -= 1 end
+            j += 1
+        end
+    end
+    if depth != 0 is return -1 end
+    return n
+end
+
+;; Koniec słowa zaczynającego się w `i`; -1 = niedomknięty cudzysłów/nawias.
+pub fn word_end(s: string, i: int) -> int is
+    let n: int = s.len()
+    let mut j: int = i
+    while j < n is
+        let c: string = s[j..j + 1]
+        if c == "(" && j > i && s[j - 1..j] == "=" && is_assign_prefix(s[i..j - 1]) is
+            ;; `a=( ... )` i `a+=( ... )` to jedno słowo
+            let k: int = skip_group(s, j)
+            if k < 0 is return -1 end
+            j = k
+            continue
+        end
+        if is_meta(c) is return j end
+        if c == "\\" is
+            if j + 1 >= n is return -1 end
+            j += 2
+        elsif c == "'" || c == "\"" || c == "`" is
+            let k: int = skip_quoted(s, j)
+            if k < 0 is return -1 end
+            j = k
+        elsif c == "$" && j + 1 < n && (s[j + 1..j + 2] == "(" || s[j + 1..j + 2] == sys::chr(123)) is
+            let k: int = skip_group(s, j + 1)
+            if k < 0 is return -1 end
+            j = k
+        else is
+            j += 1
+        end
+    end
+    return j
+end
+
+fn operator_at(s: string, i: int) -> string is
+    let n: int = s.len()
+    if i + 3 <= n is
+        let t: string = s[i..i + 3]
+        if t == "<<-" || t == "<<<" || t == "&>>" is return t end
+    end
+    if i + 2 <= n is
+        let t: string = s[i..i + 2]
+        if t == "&&" || t == "||" || t == ";;" || t == "<<" || t == ">>" || t == ">&" || t == "<&" || t == "&>" || t == ">|" is return t end
+    end
+    return s[i..i + 1]
+end
+
+fn all_digits(s: string) -> bool is
+    if s.len() == 0 is return false end
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = sys::ord(s, i)
+        if c < 48 || c > 57 is return false end
+        i += 1
+    end
+    return true
+end
+
+fn unquote_delim(w: string) -> string is
+    return w.replace("'", "").replace("\"", "").replace("\\", "")
+end
+
+;; pozycja, w której może zaczynać się komenda (dla `((`)
+fn at_command_start(toks: [Token]) -> bool is
+    if toks.len() == 0 is return true end
+    let t: Token = toks[toks.len() - 1]
+    if t.kind == "nl" is return true end
+    if t.kind == "op" is return t.text == ";" || t.text == "&&" || t.text == "||" || t.text == "&" || t.text == "|" end
+    return t.text == "for" || t.text == "if" || t.text == "while" || t.text == "until" || t.text == "then" || t.text == "do" || t.text == "else" || t.text == "elif"
+end
+
+pub fn lex(s: string) -> Lexed is
+    let mut toks: [Token] = []
+    let mut pending: [int] = []      ;; indeksy tokenów `<<` czekających na treść
+    let n: int = s.len()
+    let mut i: int = 0
+    while i < n is
+        let c: string = s[i..i + 1]
+        if c == " " || c == "\t" || c == "\r" is
+            i += 1
+        elsif c == "\\" && i + 1 < n && s[i + 1..i + 2] == "\n" is
+            i += 2
+        elsif toks.len() > 0 && toks[toks.len() - 1].kind == "word" && toks[toks.len() - 1].text == "=~" is
+            let e: int = regex_end(s, i)
+            if e < 0 || e == i is return Lexed { toks: toks, incomplete: true, err: "" } end
+            toks.push(tok("word", s[i..e], i))
+            i = e
+        elsif c == "#" is
+            while i < n && s[i..i + 1] != "\n" is i += 1 end
+        elsif c == "\n" is
+            toks.push(tok("nl", "\n", i))
+            i += 1
+            let mut h: int = 0
+            while h < pending.len() is
+                let at: int = pending[h]
+                if at + 1 >= toks.len() is return Lexed { toks: toks, incomplete: false, err: "brak ogranicznika heredoc" } end
+                let delim: string = unquote_delim(toks[at + 1].text)
+                let strip: bool = toks[at].text == "<<-"
+                let mut body: string = ""
+                let mut done: bool = false
+                while i < n && !done is
+                    let mut e: int = i
+                    while e < n && s[e..e + 1] != "\n" is e += 1 end
+                    let mut line: string = s[i..e]
+                    if strip is
+                        while line.len() > 0 && line[0..1] == "\t" is line = line[1..line.len()] end
+                    end
+                    i = e + 1
+                    if line == delim is
+                        done = true
+                    else is
+                        body = body + line + "\n"
+                    end
+                end
+                if !done is return Lexed { toks: toks, incomplete: true, err: "" } end
+                let mut t: Token = toks[at]
+                t.body = body
+                toks[at] = t
+                h += 1
+            end
+            let empty: [int] = []
+            pending = empty
+        elsif c == "(" && i + 1 < n && s[i + 1..i + 2] == "(" && at_command_start(toks) is
+            let e: int = skip_group(s, i)
+            if e < 0 is return Lexed { toks: toks, incomplete: true, err: "" } end
+            toks.push(tok("word", s[i..e], i))
+            i = e
+        elsif is_meta(c) is
+            let op: string = operator_at(s, i)
+            if op == "<<" || op == "<<-" is pending.push(toks.len()) end
+            toks.push(tok("op", op, i))
+            i += op.len()
+        else is
+            let e: int = word_end(s, i)
+            if e < 0 is return Lexed { toks: toks, incomplete: true, err: "" } end
+            let w: string = s[i..e]
+            if e < n && (s[e..e + 1] == "<" || s[e..e + 1] == ">") && all_digits(w) is
+                let op: string = operator_at(s, e)
+                if op == "<<" || op == "<<-" is pending.push(toks.len()) end
+                let mut t: Token = tok("op", op, i)
+                t.fd = w.parse_int()
+                toks.push(t)
+                i = e + op.len()
+            else is
+                toks.push(tok("word", w, i))
+                i = e
+            end
+        end
+    end
+    let waiting: bool = pending.len() > 0
+    toks.push(tok("eof", "", n))
+    return Lexed { toks: toks, incomplete: waiting, err: "" }
+end
