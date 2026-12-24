@@ -1,0 +1,20 @@
+check	składnia i typy
+compile	zbuduj binarkę
+run	zbuduj i uruchom
+test	funkcje #[test]
+fmt	formatowanie
+fix	migracja edycji
+new	nowy projekt
+editions
+docs
+help
+lib
+lsp
+targets
+ffi-header
+
+[compile]
+--release	optymalizacja
+-o	plik wyjściowy
+--edition	edycja H#
+--target	platforma docelowa
