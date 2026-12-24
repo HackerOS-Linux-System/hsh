@@ -1,0 +1,354 @@
+using: 2027
+;; hsh :: state — stan shella i zmienne. Eksportowane żyją w environ, lokalne w tablicy.
+
+mod sys
+mod parse
+
+pub struct Job is
+    pub id: int
+    pub pgid: int
+    pub pids: [int]
+    pub st: [int]        ;; -2 działa, >=1000 zatrzymany, inaczej kod wyjścia
+    pub cmd: string
+end
+
+;; tablica indeksowana (klucze to liczby, posortowane) albo asocjacyjna
+pub struct ShArr is
+    pub name: string
+    pub assoc: bool
+    pub keys: [string]
+    pub vals: [string]
+end
+
+pub struct Shell is
+    pub arrays: [ShArr]
+    pub optpos: int           ;; getopts: pozycja w grupie flag
+    pub optind_seen: int
+    pub vnames: [string]
+    pub vvals: [string]
+    pub ro: [string]
+    pub anames: [string]
+    pub avals: [string]
+    pub alias_busy: [string]
+    pub funcs: [parse::Node]
+    pub traps: [string]       ;; nazwy sygnałów
+    pub trapcmds: [string]
+    pub args: [string]
+    pub arg0: string
+    pub jobs: [Job]
+    pub lnames: [string]      ;; stos `local`: nazwa, poprzednia wartość, czy istniała
+    pub lvals: [string]
+    pub lhad: [string]
+    pub larrays: [ShArr]      ;; kopie tablic przesłoniętych przez `local`
+    pub edit_vi: bool
+    pub dirstack: [string]
+    pub status: int
+    pub cmdsub_status: int
+    pub last_bg: int
+    pub pid: int
+    pub errexit: bool
+    pub xtrace: bool
+    pub nounset: bool
+    pub pipefail: bool
+    pub running: bool
+    pub interactive: bool
+    pub jc: bool              ;; job control (terminal + grupy procesów)
+    pub in_child: bool        ;; można `exec` bez dodatkowego forka
+    pub abort: bool           ;; Ctrl-C / błąd: porzuć bieżącą linię
+    pub brk: int
+    pub cont: int
+    pub ret: bool
+    pub loops: int
+    pub calls: int
+    pub cond: int             ;; >0 wewnątrz warunku (errexit nie działa)
+    pub tty: int
+    pub restricted: bool
+    pub confirm_dangerous: bool
+    pub denied: [string]
+    pub approved: bool        ;; użytkownik potwierdził już całą linię
+    pub theme_name: string
+    pub history_path: string
+    pub last_dir: string
+end
+
+pub fn empty() -> [string] is
+    let a: [string] = []
+    return a
+end
+
+pub fn new_shell() -> Shell is
+    let f: [parse::Node] = []
+    let ar: [ShArr] = []
+    let lar: [ShArr] = []
+    let j: [Job] = []
+    return Shell {
+        arrays: ar, optpos: 0, optind_seen: 0, larrays: lar, edit_vi: false,
+        vnames: empty(), vvals: empty(), ro: empty(), anames: empty(), avals: empty(), alias_busy: empty(),
+        funcs: f, traps: empty(), trapcmds: empty(), args: empty(), arg0: "hsh", jobs: j, dirstack: empty(), lnames: empty(), lvals: empty(), lhad: empty(),
+        status: 0, cmdsub_status: 0, last_bg: 0, pid: sys::getpid(),
+        errexit: false, xtrace: false, nounset: false, pipefail: false,
+        running: true, interactive: false, jc: false, in_child: false, abort: false,
+        brk: 0, cont: 0, ret: false, loops: 0, calls: 0, cond: 0, tty: 0,
+        restricted: false, confirm_dangerous: true, approved: false, denied: empty(),
+        theme_name: "hacker", history_path: "", last_dir: "",
+    }
+end
+
+pub fn find(list: [string], name: string) -> int is
+    let mut i: int = 0
+    while i < list.len() is
+        if list[i] == name is return i end
+        i += 1
+    end
+    return -1
+end
+
+pub fn without(list: [string], at: int) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < list.len() is
+        if i != at is out.push(list[i]) end
+        i += 1
+    end
+    return out
+end
+
+pub fn is_name(s: string) -> bool is
+    if s.len() == 0 is return false end
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = sys::ord(s, i)
+        let alpha: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+        let digit: bool = c >= 48 && c <= 57
+        if !alpha && !(digit && i > 0) is return false end
+        i += 1
+    end
+    return true
+end
+
+pub fn is_number(s: string) -> bool is
+    let mut start: int = 0
+    if s.starts_with("-") is start = 1 end
+    if s.len() <= start || s.len() > 18 is return false end
+    let mut i: int = start
+    while i < s.len() is
+        let c: int = sys::ord(s, i)
+        if c < 48 || c > 57 is return false end
+        i += 1
+    end
+    return true
+end
+
+pub fn find_array(sh: &mut Shell, n: string) -> int is
+    let mut i: int = 0
+    while i < sh.arrays.len() is
+        if sh.arrays[i].name == n is return i end
+        i += 1
+    end
+    return -1
+end
+
+;; usuwa i tworzy pustą tablicę; false = tylko do odczytu
+pub fn new_array(sh: &mut Shell, n: string, assoc: bool) -> bool is
+    if find(sh.ro, n) >= 0 is
+        sys::err_line("hsh: " + n + ": zmienna tylko do odczytu")
+        sh.status = 1
+        return false
+    end
+    unset(sh, n)
+    sh.arrays.push(ShArr { name: n, assoc: assoc, keys: empty(), vals: empty() })
+    return true
+end
+
+pub fn array_values(sh: &mut Shell, n: string) -> [string] is
+    let i: int = find_array(sh, n)
+    if i >= 0 is return sh.arrays[i].vals end
+    let mut out: [string] = []
+    if has_var(sh, n) is out.push(get(sh, n)) end
+    return out
+end
+
+pub fn array_keys(sh: &mut Shell, n: string) -> [string] is
+    let i: int = find_array(sh, n)
+    if i >= 0 is return sh.arrays[i].keys end
+    let mut out: [string] = []
+    if has_var(sh, n) is out.push("0") end
+    return out
+end
+
+pub fn elem(sh: &mut Shell, n: string, key: string) -> (string, bool) is
+    let i: int = find_array(sh, n)
+    if i < 0 is
+        if key == "0" && has_var(sh, n) is return (get(sh, n), true) end
+        return ("", false)
+    end
+    let a: ShArr = sh.arrays[i]
+    let mut k: string = key
+    if !a.assoc && key.starts_with("-") && a.keys.len() > 0 is
+        k = to_string(a.keys[a.keys.len() - 1].parse_int() + 1 + key.parse_int())
+    end
+    let at: int = find(a.keys, k)
+    if at < 0 is return ("", false) end
+    return (a.vals[at], true)
+end
+
+pub fn set_elem(sh: &mut Shell, n: string, key: string, v: string) -> bool is
+    if find(sh.ro, n) >= 0 is
+        sys::err_line("hsh: " + n + ": zmienna tylko do odczytu")
+        sh.status = 1
+        return false
+    end
+    let mut i: int = find_array(sh, n)
+    if i < 0 is
+        let had: bool = has_var(sh, n)
+        let old: string = get(sh, n)
+        new_array(sh, n, false)
+        i = find_array(sh, n)
+        if had is set_elem(sh, n, "0", old) end
+    end
+    let mut a: ShArr = sh.arrays[i]
+    let mut k: string = key
+    if !a.assoc && key.starts_with("-") is
+        let mut top: int = 0
+        if a.keys.len() > 0 is top = a.keys[a.keys.len() - 1].parse_int() + 1 end
+        if top + key.parse_int() < 0 is
+            sys::err_line("hsh: " + n + ": zły indeks tablicy")
+            sh.status = 1
+            return false
+        end
+        k = to_string(top + key.parse_int())
+    end
+    let count: int = a.keys.len()
+    ;; szybka ścieżka: dopisywanie na końcu
+    let append: bool = count == 0 || (!a.assoc && k.parse_int() > a.keys[count - 1].parse_int())
+    let mut at: int = -1
+    if !append is at = find(a.keys, k) end
+    if at >= 0 is
+        a.vals[at] = v
+    else is
+        a.keys.push(k)
+        a.vals.push(v)
+        if !a.assoc is
+            let mut j: int = a.keys.len() - 1
+            while j > 0 && a.keys[j - 1].parse_int() > k.parse_int() is
+                a.keys[j] = a.keys[j - 1]
+                a.vals[j] = a.vals[j - 1]
+                j -= 1
+            end
+            a.keys[j] = k
+            a.vals[j] = v
+        end
+    end
+    sh.arrays[i] = a
+    return true
+end
+
+pub fn unset_elem(sh: &mut Shell, n: string, key: string) is
+    let i: int = find_array(sh, n)
+    if i < 0 is return end
+    let mut a: ShArr = sh.arrays[i]
+    let at: int = find(a.keys, key)
+    if at < 0 is return end
+    a.keys = without(a.keys, at)
+    a.vals = without(a.vals, at)
+    sh.arrays[i] = a
+end
+
+fn drop_array(sh: &mut Shell, at: int) is
+    let mut keep: [ShArr] = []
+    let mut i: int = 0
+    while i < sh.arrays.len() is
+        if i != at is keep.push(sh.arrays[i]) end
+        i += 1
+    end
+    sh.arrays = keep
+end
+
+pub fn has_var(sh: &mut Shell, n: string) -> bool is
+    return find(sh.vnames, n) >= 0 || sys::hasenv(n) || find_array(sh, n) >= 0
+end
+
+pub fn get(sh: &mut Shell, n: string) -> string is
+    let i: int = find(sh.vnames, n)
+    if i >= 0 is return sh.vvals[i] end
+    if find_array(sh, n) >= 0 is
+        let (v, _ok) = elem(sh, n, "0")
+        return v
+    end
+    return sys::getenv(n)
+end
+
+pub fn set(sh: &mut Shell, n: string, v: string) -> bool is
+    if find(sh.ro, n) >= 0 is
+        sys::err_line("hsh: " + n + ": zmienna tylko do odczytu")
+        sh.status = 1
+        return false
+    end
+    if find_array(sh, n) >= 0 is return set_elem(sh, n, "0", v) end
+    if sys::hasenv(n) is
+        sys::setenv(n, v)
+        return true
+    end
+    let i: int = find(sh.vnames, n)
+    if i >= 0 is
+        sh.vvals[i] = v
+    else is
+        sh.vnames.push(n)
+        sh.vvals.push(v)
+    end
+    return true
+end
+
+pub fn unset(sh: &mut Shell, n: string) is
+    if find(sh.ro, n) >= 0 is
+        sys::err_line("hsh: " + n + ": zmienna tylko do odczytu")
+        return
+    end
+    sys::unsetenv(n)
+    let a: int = find_array(sh, n)
+    if a >= 0 is drop_array(sh, a) end
+    let i: int = find(sh.vnames, n)
+    if i >= 0 is
+        sh.vnames = without(sh.vnames, i)
+        sh.vvals = without(sh.vvals, i)
+    end
+end
+
+pub fn export_var(sh: &mut Shell, n: string, v: string) is
+    if find(sh.ro, n) >= 0 is
+        sys::err_line("hsh: " + n + ": zmienna tylko do odczytu")
+        sh.status = 1
+        return
+    end
+    unset(sh, n)
+    sys::setenv(n, v)
+end
+
+pub fn set_alias(sh: &mut Shell, n: string, v: string) is
+    let i: int = find(sh.anames, n)
+    if i >= 0 is
+        sh.avals[i] = v
+    else is
+        sh.anames.push(n)
+        sh.avals.push(v)
+    end
+end
+
+pub fn find_func(sh: &mut Shell, n: string) -> int is
+    let mut i: int = 0
+    while i < sh.funcs.len() is
+        if sh.funcs[i].name == n is return i end
+        i += 1
+    end
+    return -1
+end
+
+pub fn copy_list(list: [string]) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < list.len() is
+        out.push(list[i])
+        i += 1
+    end
+    return out
+end
