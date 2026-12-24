@@ -1,0 +1,936 @@
+using: 2027
+;; hsh :: run — wykonawca drzewa: procesy, potoki, przekierowania, job control, trapy.
+
+mod sys
+mod state
+mod parse
+mod lex
+mod expand
+mod arith
+mod cond
+mod builtins
+mod security
+
+pub fn run_source(sh: &mut state::Shell, src: string) is
+    let p: parse::Parsed = parse::parse(src)
+    if p.err != "" || p.incomplete is
+        let mut msg: string = p.err
+        if msg == "" is msg = "błąd składni: nieoczekiwany koniec wejścia" end
+        sys::err_line("hsh: " + msg)
+        sh.status = 2
+        return
+    end
+    run_node(sh, p.root)
+end
+
+;; czy trzeba przerwać bieżącą listę
+fn stopping(sh: &mut state::Shell) -> bool is
+    return !sh.running || sh.abort || sh.brk > 0 || sh.cont > 0 || sh.ret
+end
+
+pub fn check_traps(sh: &mut state::Shell) is
+    let names: [string] = ["INT", "TERM", "HUP"]
+    let nums: [int] = [2, 15, 1]
+    let mut i: int = 0
+    while i < 3 is
+        let t: int = state::find(sh.traps, names[i])
+        ;; SIGINT w trybie interaktywnym jest zablokowany, więc też trzeba go odebrać
+        if (t >= 0 || (i == 0 && sh.jc)) && sys::take_signal(nums[i]) is
+            if t >= 0 is
+                run_trap(sh, sh.trapcmds[t])
+            else is
+                sh.abort = true
+                sh.status = 130
+            end
+        end
+        i += 1
+    end
+end
+
+pub fn run_trap(sh: &mut state::Shell, cmd: string) is
+    if cmd == "" is return end
+    let status: int = sh.status
+    let was_running: bool = sh.running
+    sh.running = true
+    run_source(sh, cmd)
+    if sh.running is
+        sh.status = status
+        sh.running = was_running
+    end
+end
+
+pub fn finish_shell(sh: &mut state::Shell) is
+    let t: int = state::find(sh.traps, "EXIT")
+    if t >= 0 is
+        let cmd: string = sh.trapcmds[t]
+        sh.trapcmds[t] = ""
+        sh.abort = false
+        sh.ret = false
+        run_trap(sh, cmd)
+    end
+end
+
+pub fn run_node(sh: &mut state::Shell, n: parse::Node) is
+    if stopping(sh) is return end
+    let k: string = n.kind
+    if k == "seq" is
+        let mut i: int = 0
+        while i < n.kids.len() && !stopping(sh) is
+            run_node(sh, n.kids[i])
+            check_traps(sh)
+            i += 1
+        end
+        return
+    end
+    if k == "and" || k == "or" is
+        sh.cond += 1
+        run_node(sh, n.kids[0])
+        sh.cond -= 1
+        if (k == "and" && sh.status == 0) || (k == "or" && sh.status != 0) is run_node(sh, n.kids[1]) end
+        return
+    end
+    if k == "if" is
+        run_if(sh, n)
+    elsif k == "while" || k == "until" is
+        run_while(sh, n)
+    elsif k == "for" || k == "cfor" || k == "case" || k == "group" || k == "arith" || k == "cond" is
+        run_compound(sh, n)
+        if (k == "cond" || k == "arith") && sh.errexit && sh.status != 0 && sh.cond == 0 is sh.running = false end
+    elsif k == "func" is
+        let at: int = state::find_func(sh, n.name)
+        if at >= 0 is sh.funcs[at] = n else is sh.funcs.push(n) end
+        sh.status = 0
+    elsif k == "bg" is
+        run_background(sh, n)
+    else is
+        if k == "cmd" is
+            run_cmd(sh, n)
+        elsif k == "pipe" is
+            run_pipeline(sh, n)
+        elsif k == "subshell" is
+            run_subshell(sh, n)
+        end
+        if sh.errexit && sh.status != 0 && sh.cond == 0 && !(k == "pipe" && n.flag) is sh.running = false end
+    end
+end
+
+fn run_cond(sh: &mut state::Shell, n: parse::Node) is
+    sh.cond += 1
+    run_node(sh, n)
+    sh.cond -= 1
+end
+
+fn run_if(sh: &mut state::Shell, n: parse::Node) is
+    let saved: [int] = redirect(sh, n.redirs)
+    if saved.len() > 0 && saved[0] == -100 is return end
+    let mut i: int = 0
+    let mut done: bool = false
+    while i + 1 < n.kids.len() && !done && !stopping(sh) is
+        run_cond(sh, n.kids[i])
+        if sh.status == 0 && !stopping(sh) is
+            run_node(sh, n.kids[i + 1])
+            done = true
+        end
+        i += 2
+    end
+    if !done && !stopping(sh) is
+        if n.kids.len() % 2 == 1 is run_node(sh, n.kids[n.kids.len() - 1]) else is sh.status = 0 end
+    end
+    restore(saved)
+end
+
+;; obsługuje break/continue po obiegu pętli; true = wyjdź z pętli
+fn loop_exit(sh: &mut state::Shell) -> bool is
+    check_traps(sh)
+    if sh.brk > 0 is
+        sh.brk -= 1
+        return true
+    end
+    if sh.cont > 0 is
+        sh.cont -= 1
+        return sh.cont > 0
+    end
+    return !sh.running || sh.abort || sh.ret
+end
+
+fn run_while(sh: &mut state::Shell, n: parse::Node) is
+    let saved: [int] = redirect(sh, n.redirs)
+    if saved.len() > 0 && saved[0] == -100 is return end
+    sh.loops += 1
+    let mut last: int = 0
+    while sh.running && !sh.abort is
+        run_cond(sh, n.kids[0])
+        if stopping(sh) is
+            if loop_exit(sh) is break end
+        end
+        if (sh.status == 0) != (n.kind == "while") is break end
+        run_node(sh, n.kids[1])
+        last = sh.status
+        if loop_exit(sh) is break end
+    end
+    sh.loops -= 1
+    if sh.running && !sh.abort && !sh.ret is sh.status = last end
+    restore(saved)
+end
+
+fn arith_value(sh: &mut state::Shell, src: string) -> int is
+    let (v, err) = arith::eval(sh, expand::heredoc(sh, src))
+    if err != "" is
+        sys::err_line("hsh: " + err)
+        sh.status = 1
+        sh.abort = true
+        return 0
+    end
+    return v
+end
+
+fn run_compound(sh: &mut state::Shell, n: parse::Node) is
+    let saved: [int] = redirect(sh, n.redirs)
+    if saved.len() > 0 && saved[0] == -100 is return end
+    if n.kind == "group" is
+        run_node(sh, n.kids[0])
+    elsif n.kind == "cond" is
+        sh.status = cond::eval(sh, n.words)
+    elsif n.kind == "arith" is
+        let v: int = arith_value(sh, n.name)
+        if !sh.abort is
+            if v != 0 is sh.status = 0 else is sh.status = 1 end
+        end
+    elsif n.kind == "for" is
+        let mut items: [string] = sh.args
+        if n.flag is items = expand::words(sh, n.words) end
+        sh.loops += 1
+        sh.status = 0
+        let mut i: int = 0
+        while i < items.len() && sh.running && !sh.abort is
+            state::set(sh, n.name, items[i])
+            run_node(sh, n.kids[0])
+            if loop_exit(sh) is break end
+            i += 1
+        end
+        sh.loops -= 1
+    elsif n.kind == "cfor" is
+        arith_value(sh, n.words[0])
+        sh.loops += 1
+        let mut last: int = 0
+        while sh.running && !sh.abort is
+            if n.words[1].trim() != "" is
+                if arith_value(sh, n.words[1]) == 0 is break end
+            end
+            run_node(sh, n.kids[0])
+            last = sh.status
+            if loop_exit(sh) is break end
+            arith_value(sh, n.words[2])
+        end
+        sh.loops -= 1
+        if !sh.abort is sh.status = last end
+    elsif n.kind == "case" is
+        let subject: string = expand::single(sh, n.name)
+        sh.status = 0
+        let mut i: int = 0
+        let mut hit: bool = false
+        while i < n.kids.len() && !hit is
+            let arm: parse::Node = n.kids[i]
+            let mut j: int = 0
+            while j < arm.words.len() && !hit is
+                hit = sys::fnmatch(expand::pattern(sh, arm.words[j]), subject)
+                j += 1
+            end
+            if hit is run_node(sh, arm.kids[0]) end
+            i += 1
+        end
+    end
+    restore(saved)
+end
+
+;; ── przekierowania ─────────────────────────────────────────────────────────
+;; Zwraca pary (fd, kopia) do `restore`; [-100] = błąd.
+
+fn save_fd(saved: &mut [int], fd: int) is
+    saved.push(fd)
+    saved.push(sys::dup_high(fd))
+end
+
+fn move_fd(src: int, dst: int) is
+    if src != dst is
+        sys::dup2(src, dst)
+        sys::close(src)
+    end
+end
+
+pub fn redirect(sh: &mut state::Shell, redirs: [parse::Redir]) -> [int] is
+    let mut saved: [int] = []
+    let mut i: int = 0
+    while i < redirs.len() is
+        let r: parse::Redir = redirs[i]
+        let op: string = r.op
+        let mut fd: int = r.fd
+        if fd < 0 is
+            if op == "<" || op == "<<" || op == "<<-" || op == "<<<" || op == "<&" is fd = 0 else is fd = 1 end
+        end
+        let mut src: int = -1
+        let mut name: string = ""
+        let mut both: bool = false
+        if op == "<<" || op == "<<-" is
+            let literal: bool = r.target.contains("'") || r.target.contains("\"") || r.target.contains("\\")
+            if literal is src = sys::memfile(r.body) else is src = sys::memfile(expand::heredoc(sh, r.body)) end
+        elsif op == "<<<" is
+            src = sys::memfile(expand::single(sh, r.target) + "\n")
+        else is
+            name = expand::single(sh, r.target)
+            if (op == ">&" || op == "<&") && (state::is_number(name) || name == "-") is
+                save_fd(&mut saved, fd)
+                if name == "-" is sys::close(fd) else is
+                    if sys::dup2(name.parse_int(), fd) < 0 is
+                        sys::err_line("hsh: " + name + ": zły deskryptor")
+                        return fail_redirect(sh, saved)
+                    end
+                end
+                i += 1
+                continue
+            end
+            if op == "<" is
+                src = sys::open_read(name)
+            else is
+                if sh.restricted is
+                    sys::err_line("hsh: tryb restricted: przekierowanie zablokowane")
+                    return fail_redirect(sh, saved)
+                end
+                src = sys::open_write(name, op == ">>" || op == "&>>")
+                both = op == "&>" || op == "&>>" || op == ">&"
+            end
+        end
+        if src < 0 is
+            sys::err_line("hsh: " + name + ": nie można otworzyć")
+            return fail_redirect(sh, saved)
+        end
+        save_fd(&mut saved, fd)
+        if both is
+            save_fd(&mut saved, 2)
+            sys::dup2(src, 2)
+        end
+        move_fd(src, fd)
+        i += 1
+    end
+    return saved
+end
+
+fn fail_redirect(sh: &mut state::Shell, saved: [int]) -> [int] is
+    restore(saved)
+    sh.status = 1
+    let bad: [int] = [-100]
+    return bad
+end
+
+pub fn restore(saved: [int]) is
+    let mut i: int = saved.len() - 2
+    while i >= 0 is
+        if saved[i + 1] < 0 is
+            sys::close(saved[i])
+        else is
+            sys::dup2(saved[i + 1], saved[i])
+            sys::close(saved[i + 1])
+        end
+        i -= 2
+    end
+end
+
+;; ── procesy i joby ─────────────────────────────────────────────────────────
+
+;; po fork(): grupa procesów, terminal, domyślne sygnały
+fn child_setup(sh: &mut state::Shell, pgid: int, foreground: bool) is
+    if sh.jc is
+        sys::setpgid(0, pgid)
+        if foreground is
+            let mut g: int = pgid
+            if g == 0 is g = sys::getpid() end
+            sys::give_terminal(g)
+        end
+    end
+    if sh.interactive || sh.jc || sh.traps.len() > 0 is sys::reset_signals() end
+    sh.jc = false
+    sh.interactive = false
+    sh.in_child = false
+    sh.traps = state::empty()
+    sh.trapcmds = state::empty()
+    let jobs: [state::Job] = []
+    sh.jobs = jobs
+end
+
+fn child_exit(sh: &mut state::Shell) is
+    finish_shell(sh)
+    sys::exit_now(sh.status)
+end
+
+fn next_job_id(sh: &mut state::Shell) -> int is
+    let mut id: int = 1
+    let mut i: int = 0
+    while i < sh.jobs.len() is
+        if sh.jobs[i].id >= id is id = sh.jobs[i].id + 1 end
+        i += 1
+    end
+    return id
+end
+
+;; czeka na grupę pierwszoplanową; status ostatniego etapu (lub pipefail)
+pub fn wait_foreground(sh: &mut state::Shell, pgid: int, pids: [int], cmd: string) is
+    let mut st: [int] = []
+    let mut stopped: bool = false
+    let mut interrupted: bool = false
+    let mut failed: int = 0
+    let mut i: int = 0
+    while i < pids.len() is
+        let mut r: int = -2
+        if pids[i] > 0 is r = sys::wait(pids[i], false) end
+        if r >= 1000 is stopped = true end
+        if r == 130 is interrupted = true end
+        if r > 0 && r < 1000 is failed = r end
+        st.push(r)
+        i += 1
+    end
+    if sh.jc is
+        sys::give_terminal(sys::getpgrp())
+        ;; tryb terminala przywracamy tylko po programie zabitym lub zatrzymanym,
+        ;; żeby nie cofać świadomego `stty`
+        if stopped || failed > 128 is sys::tty_restore(sh.tty) end
+    end
+    let mut last: int = st[st.len() - 1]
+    if stopped is
+        let id: int = next_job_id(sh)
+        sh.jobs.push(state::Job { id: id, pgid: pgid, pids: pids, st: st, cmd: cmd })
+        sys::err_line("\n[" + to_string(id) + "]+  Zatrzymany  " + cmd)
+        sh.status = 148
+        sh.abort = true
+        return
+    end
+    if last < 0 is last = 127 end
+    if sh.pipefail && last == 0 is last = failed end
+    sh.status = last
+    if interrupted && sh.jc is
+        sys::out("\n")
+        if state::find(sh.traps, "INT") < 0 is sh.abort = true end
+    end
+end
+
+pub fn describe(n: parse::Node) -> string is
+    if n.kind == "cmd" is return n.words.join(" ") end
+    let mut parts: [string] = []
+    let mut i: int = 0
+    while i < n.kids.len() is
+        parts.push(describe(n.kids[i]))
+        i += 1
+    end
+    if n.kind == "pipe" is return parts.join(" | ") end
+    if n.kind == "and" is return parts.join(" && ") end
+    if n.kind == "or" is return parts.join(" || ") end
+    if n.kind == "seq" is return parts.join("; ") end
+    if n.kind == "subshell" is return "( " + parts.join("; ") + " )" end
+    return n.kind + " ..."
+end
+
+fn run_background(sh: &mut state::Shell, n: parse::Node) is
+    let pid: int = sys::fork()
+    if pid == 0 is
+        let jc: bool = sh.jc
+        child_setup(sh, 0, false)
+        if !jc is
+            let nul: int = sys::open_read("/dev/null")
+            move_fd(nul, 0)
+        end
+        run_node(sh, n.kids[0])
+        child_exit(sh)
+    end
+    if pid < 0 is
+        sys::err_line("hsh: fork nie powiódł się")
+        sh.status = 1
+        return
+    end
+    if sh.jc is sys::setpgid(pid, pid) end
+    let id: int = next_job_id(sh)
+    let pids: [int] = [pid]
+    let st: [int] = [-2]
+    sh.jobs.push(state::Job { id: id, pgid: pid, pids: pids, st: st, cmd: describe(n.kids[0]) })
+    sh.last_bg = pid
+    sh.status = 0
+    if sh.interactive is sys::err_line("[" + to_string(id) + "] " + to_string(pid)) end
+end
+
+fn run_subshell(sh: &mut state::Shell, n: parse::Node) is
+    let pid: int = sys::fork()
+    if pid == 0 is
+        child_setup(sh, 0, true)
+        let saved: [int] = redirect(sh, n.redirs)
+        if saved.len() > 0 && saved[0] == -100 is sys::exit_now(1) end
+        run_node(sh, n.kids[0])
+        child_exit(sh)
+    end
+    if sh.jc is sys::setpgid(pid, pid) end
+    let pids: [int] = [pid]
+    wait_foreground(sh, pid, pids, describe(n))
+end
+
+fn run_pipeline(sh: &mut state::Shell, n: parse::Node) is
+    let count: int = n.kids.len()
+    if count == 1 is
+        run_cond(sh, n.kids[0])
+    else is
+        let mut pids: [int] = []
+        let mut pgid: int = 0
+        let mut prev: int = -1
+        let mut i: int = 0
+        while i < count is
+            let mut r: int = -1
+            let mut w: int = -1
+            if i < count - 1 is
+                let (pr, pw) = sys::pipe()
+                r = pr
+                w = pw
+            end
+            let pid: int = sys::fork()
+            if pid == 0 is
+                child_setup(sh, pgid, true)
+                if prev >= 0 is move_fd(prev, 0) end
+                if w >= 0 is
+                    sys::close(r)
+                    move_fd(w, 1)
+                end
+                sh.in_child = n.kids[i].kind == "cmd"      ;; `exec` bez drugiego forka
+                run_node(sh, n.kids[i])
+                child_exit(sh)
+            end
+            if pgid == 0 is pgid = pid end
+            if sh.jc is sys::setpgid(pid, pgid) end
+            pids.push(pid)
+            if prev >= 0 is sys::close(prev) end
+            if w >= 0 is sys::close(w) end
+            prev = r
+            i += 1
+        end
+        wait_foreground(sh, pgid, pids, describe(n))
+    end
+    if n.flag && !sh.abort is
+        if sh.status == 0 is sh.status = 1 else is sh.status = 0 end
+    end
+end
+
+;; `$(...)`
+pub fn capture(sh: &mut state::Shell, src: string) -> string is
+    let (r, w) = sys::pipe()
+    let pid: int = sys::fork()
+    if pid == 0 is
+        sys::close(r)
+        move_fd(w, 1)
+        sh.jc = false
+        child_setup(sh, 0, false)
+        run_source(sh, src)
+        child_exit(sh)
+    end
+    sys::close(w)
+    let mut text: string = sys::read_all(r)
+    sys::close(r)
+    let mut st: int = sys::wait(pid, false)
+    if st >= 1000 is
+        sys::kill(pid, 9)
+        st = sys::wait(pid, false)
+    end
+    sh.status = st
+    sh.cmdsub_status = st
+    if st == 130 && sh.jc is sh.abort = true end
+    while text.ends_with("\n") is text = text[0..text.len() - 1] end
+    return text
+end
+
+;; ── polecenie proste ───────────────────────────────────────────────────────
+
+fn assignment_split(w: string) -> int is
+    let eq: int = w.index_of("=")
+    if eq <= 0 is return -1 end
+    let mut name: string = w[0..eq]
+    if name.ends_with("+") is name = name[0..name.len() - 1] end
+    let br: int = name.index_of("[")
+    if br > 0 && name.ends_with("]") is name = name[0..br] end
+    if state::is_name(name) is return eq end
+    return -1
+end
+
+;; `a=(x "y z" [5]=w)`
+fn assign_array(sh: &mut state::Shell, name: string, body: string, append: bool) is
+    let at: int = state::find_array(sh, name)
+    let mut assoc: bool = false
+    if at >= 0 is assoc = sh.arrays[at].assoc end
+    let l: lex::Lexed = lex::lex(body)
+    let mut items: [string] = []
+    let mut i: int = 0
+    while i < l.toks.len() is
+        if l.toks[i].kind == "word" is items.push(l.toks[i].text) end
+        i += 1
+    end
+    ;; najpierw rozwijamy (mogą odwoływać się do starej zawartości: a=("${a[@]}" x))
+    let mut keys: [string] = []
+    let mut vals: [string] = []
+    i = 0
+    while i < items.len() is
+        let w: string = items[i]
+        let close: int = w.index_of("]=")
+        if w.starts_with("[") && close > 0 is
+            keys.push(expand::single(sh, w[1..close]))
+            vals.push(expand::single(sh, w[close + 2..w.len()]))
+        else is
+            let one: [string] = [w]
+            let many: [string] = expand::words(sh, one)
+            let mut k: int = 0
+            while k < many.len() is
+                keys.push("")
+                vals.push(many[k])
+                k += 1
+            end
+        end
+        i += 1
+    end
+    if !append is
+        if !state::new_array(sh, name, assoc) is return end
+    elsif at < 0 is
+        let had: bool = state::has_var(sh, name)
+        let old: string = state::get(sh, name)
+        state::new_array(sh, name, false)
+        if had is state::set_elem(sh, name, "0", old) end
+    end
+    let mut next: int = 0
+    let now: [string] = state::array_keys(sh, name)
+    if !assoc && now.len() > 0 is next = now[now.len() - 1].parse_int() + 1 end
+    i = 0
+    while i < vals.len() is
+        let mut key: string = keys[i]
+        if key == "" is key = to_string(next)
+        elsif !assoc is
+            let (v, _e) = arith::eval(sh, key)
+            key = to_string(v)
+        end
+        if !assoc is next = key.parse_int() + 1 end
+        state::set_elem(sh, name, key, vals[i])
+        i += 1
+    end
+end
+
+pub fn assign_word(sh: &mut state::Shell, w: string) is
+    let eq: int = w.index_of("=")
+    let mut name: string = w[0..eq]
+    let mut raw: string = w[eq + 1..w.len()]
+    let append: bool = name.ends_with("+")
+    if append is name = name[0..name.len() - 1] end
+    let br: int = name.index_of("[")
+    if br < 0 && raw.starts_with("(") && raw.ends_with(")") is
+        assign_array(sh, name, raw[1..raw.len() - 1], append)
+        return
+    end
+    if raw == "~" || raw.starts_with("~/") is raw = state::get(sh, "HOME") + raw[1..raw.len()] end
+    let mut val: string = expand::single(sh, raw)
+    if br > 0 is
+        let base: string = name[0..br]
+        let mut key: string = name[br + 1..name.len() - 1]
+        let at: int = state::find_array(sh, base)
+        if at >= 0 && sh.arrays[at].assoc is
+            key = expand::single(sh, key)
+        else is
+            let (v, err) = arith::eval(sh, expand::single(sh, key))
+            if err != "" is
+                sys::err_line("hsh: " + err)
+                sh.status = 1
+                return
+            end
+            key = to_string(v)
+        end
+        if append is
+            let (old, _ok) = state::elem(sh, base, key)
+            val = old + val
+        end
+        state::set_elem(sh, base, key, val)
+    else is
+        if append is val = state::get(sh, name) + val end
+        state::set(sh, name, val)
+    end
+    if sh.xtrace is sys::err_line("+ " + name + "=" + val) end
+end
+
+fn run_cmd(sh: &mut state::Shell, n: parse::Node) is
+    let in_child: bool = sh.in_child
+    sh.in_child = false
+    let mut first: int = 0
+    while first < n.words.len() && assignment_split(n.words[first]) > 0 is first += 1 end
+
+    ;; alias: podstawienie tekstu i ponowne parsowanie (jak w bashu)
+    if first < n.words.len() is
+        let head: string = n.words[first]
+        let a: int = state::find(sh.anames, head)
+        if a >= 0 && state::find(sh.alias_busy, head) < 0 is
+            run_alias(sh, n, first, sh.avals[a])
+            return
+        end
+    end
+
+    sh.cmdsub_status = 0
+    let mut rest: [string] = []
+    let mut i: int = first
+    while i < n.words.len() is
+        rest.push(n.words[i])
+        i += 1
+    end
+    let mut argv: [string] = []
+    if rest.len() > 0 && (rest[0] == "export" || rest[0] == "readonly" || rest[0] == "declare" || rest[0] == "local" || rest[0] == "typeset") is
+        ;; argumenty-przypisania nie podlegają dzieleniu na pola
+        argv.push(rest[0])
+        let mut j: int = 1
+        while j < rest.len() is
+            let eq: int = assignment_split(rest[j])
+            if eq > 0 && rest[j][eq + 1..rest[j].len()].starts_with("(") is
+                ;; tablica: przekazujemy surowe słowo, oznaczone bajtem 0x02
+                argv.push(sys::chr(2) + rest[j])
+            elsif eq > 0 is
+                argv.push(expand::single(sh, rest[j]))
+            else is
+                let one: [string] = [rest[j]]
+                let more: [string] = expand::words(sh, one)
+                let mut k: int = 0
+                while k < more.len() is
+                    argv.push(more[k])
+                    k += 1
+                end
+            end
+            j += 1
+        end
+    else is
+        argv = expand::words(sh, rest)
+    end
+    if sh.abort || !sh.running is return end
+
+    if argv.len() == 0 is
+        let saved: [int] = redirect(sh, n.redirs)
+        if saved.len() > 0 && saved[0] == -100 is return end
+        sh.status = sh.cmdsub_status
+        let mut j: int = 0
+        while j < first is
+            sh.status = sh.cmdsub_status
+            assign_word(sh, n.words[j])
+            j += 1
+        end
+        restore(saved)
+        return
+    end
+
+    if sh.xtrace is sys::err_line("+ " + argv.join(" ")) end
+    let name: string = argv[0]
+    let fi: int = state::find_func(sh, name)
+
+    if fi >= 0 || builtins::is_builtin(name) is
+        if name == "exec" is
+            run_exec(sh, n, argv)
+            return
+        end
+        ;; przypisania przed builtinem/funkcją są tymczasowe
+        let mut names: [string] = []
+        let mut olds: [string] = []
+        let mut had: [string] = []
+        let mut j: int = 0
+        while j < first is
+            let w: string = n.words[j]
+            let nm: string = w[0..w.index_of("=")]
+            names.push(nm)
+            olds.push(state::get(sh, nm))
+            if state::has_var(sh, nm) is had.push(nm) end
+            assign_word(sh, w)
+            j += 1
+        end
+        let saved: [int] = redirect(sh, n.redirs)
+        if saved.len() == 0 || saved[0] != -100 is
+            if fi >= 0 is call_function(sh, fi, argv) else is builtins::run_builtin(sh, argv) end
+            restore(saved)
+        end
+        j = 0
+        while j < names.len() is
+            if state::find(had, names[j]) >= 0 is state::set(sh, names[j], olds[j]) else is state::unset(sh, names[j]) end
+            j += 1
+        end
+        return
+    end
+
+    if !allowed(sh, argv) is
+        sh.status = 1
+        return
+    end
+    if in_child is exec_here(sh, n, first, argv) end
+    let pid: int = sys::fork()
+    if pid == 0 is
+        child_setup(sh, 0, true)
+        exec_here(sh, n, first, argv)
+    end
+    if pid < 0 is
+        sys::err_line("hsh: fork nie powiódł się")
+        sh.status = 1
+        return
+    end
+    if sh.jc is sys::setpgid(pid, pid) end
+    let pids: [int] = [pid]
+    wait_foreground(sh, pid, pids, argv.join(" "))
+end
+
+fn run_alias(sh: &mut state::Shell, n: parse::Node, first: int, value: string) is
+    let head: string = n.words[first]
+    let mut parts: [string] = []
+    let mut i: int = 0
+    while i < n.words.len() is
+        if i == first is parts.push(value) else is parts.push(n.words[i]) end
+        i += 1
+    end
+    let p: parse::Parsed = parse::parse(parts.join(" "))
+    if p.err != "" || p.incomplete is
+        sys::err_line("hsh: błąd w aliasie " + head)
+        sh.status = 2
+        return
+    end
+    let depth: int = sh.alias_busy.len()
+    sh.alias_busy.push(head)
+    let mut root: parse::Node = p.root
+    if root.kids.len() == 1 && root.kids[0].kind == "cmd" is
+        let mut c: parse::Node = root.kids[0]
+        let mut j: int = 0
+        while j < n.redirs.len() is
+            c.redirs.push(n.redirs[j])
+            j += 1
+        end
+        run_node(sh, c)
+    else is
+        let saved: [int] = redirect(sh, n.redirs)
+        if saved.len() == 0 || saved[0] != -100 is
+            run_node(sh, root)
+            restore(saved)
+        end
+    end
+    sh.alias_busy = state::without(sh.alias_busy, depth)
+end
+
+fn allowed(sh: &mut state::Shell, argv: [string]) -> bool is
+    let line: string = argv.join(" ")
+    if sh.restricted is
+        let v: string = security::restricted_violation(line)
+        if v != "" is
+            sys::err_line("hsh: zablokowane w trybie restricted: " + v)
+            return false
+        end
+    end
+    let denied: string = security::is_denied_command(line, sh.denied)
+    if denied != "" is
+        sys::err_line("hsh: polecenie zablokowane w konfiguracji: " + denied)
+        return false
+    end
+    if sh.confirm_dangerous && sh.interactive && !sh.approved is
+        if !security::confirm_dangerous(line) is
+            sys::err_line("przerwano")
+            return false
+        end
+    end
+    return true
+end
+
+;; wykonuje program w bieżącym procesie (dziecku); nie wraca
+fn exec_here(sh: &mut state::Shell, n: parse::Node, first: int, argv: [string]) is
+    let mut j: int = 0
+    while j < first is
+        let w: string = n.words[j]
+        let nm: string = w[0..w.index_of("=")]
+        assign_word(sh, w)
+        state::export_var(sh, nm, state::get(sh, nm))
+        j += 1
+    end
+    let saved: [int] = redirect(sh, n.redirs)
+    if saved.len() > 0 && saved[0] == -100 is sys::exit_now(1) end
+    let errno: int = sys::exec(argv)
+    let name: string = argv[0]
+    if errno == 2 && !name.contains("/") is
+        sys::err_line("hsh: " + name + ": nie znaleziono polecenia" + builtins::hint(sh, name))
+        sys::exit_now(127)
+    end
+    if errno == 2 is
+        sys::err_line("hsh: " + name + ": nie ma takiego pliku")
+        sys::exit_now(127)
+    end
+    sys::err_line("hsh: " + name + ": nie można uruchomić")
+    sys::exit_now(126)
+end
+
+fn run_exec(sh: &mut state::Shell, n: parse::Node, argv: [string]) is
+    let saved: [int] = redirect(sh, n.redirs)
+    if saved.len() > 0 && saved[0] == -100 is return end
+    if argv.len() == 1 is
+        sh.status = 0       ;; `exec >plik` zostaje na stałe
+        return
+    end
+    let mut rest: [string] = []
+    let mut i: int = 1
+    while i < argv.len() is
+        rest.push(argv[i])
+        i += 1
+    end
+    if !allowed(sh, rest) is
+        restore(saved)
+        sh.status = 1
+        return
+    end
+    sys::reset_signals()
+    sys::exec(rest)
+    sys::err_line("hsh: exec: " + rest[0] + ": nie można uruchomić")
+    sh.status = 127
+    if !sh.interactive is sh.running = false end
+end
+
+pub fn call_function(sh: &mut state::Shell, at: int, argv: [string]) is
+    if sh.calls >= 500 is
+        sys::err_line("hsh: " + argv[0] + ": zbyt głęboka rekurencja")
+        sh.status = 1
+        sh.abort = true
+        return
+    end
+    let f: parse::Node = sh.funcs[at]
+    let old: [string] = sh.args
+    let mut args: [string] = []
+    let mut i: int = 1
+    while i < argv.len() is
+        args.push(argv[i])
+        i += 1
+    end
+    sh.args = args
+    let mark: int = sh.lnames.len()
+    let amark: int = sh.larrays.len()
+    sh.calls += 1
+    let loops: int = sh.loops
+    sh.loops = 0
+    run_node(sh, f.kids[0])
+    sh.loops = loops
+    sh.calls -= 1
+    sh.ret = false
+    sh.args = old
+    let mut k: int = sh.lnames.len() - 1
+    while k >= mark is
+        let lname: string = sh.lnames[k]
+        if state::find_array(sh, lname) >= 0 || sh.lhad[k] == "" is state::unset(sh, lname) end
+        if sh.lhad[k] == "1" is
+            state::set(sh, lname, sh.lvals[k])
+        elsif sh.lhad[k] == "a" is
+            let mut q: int = amark
+            while q < sh.larrays.len() is
+                if sh.larrays[q].name == lname is sh.arrays.push(sh.larrays[q]) end
+                q += 1
+            end
+        end
+        sh.lnames = state::without(sh.lnames, k)
+        sh.lvals = state::without(sh.lvals, k)
+        sh.lhad = state::without(sh.lhad, k)
+        k -= 1
+    end
+    let mut keep: [state::ShArr] = []
+    let mut q: int = 0
+    while q < amark is
+        keep.push(sh.larrays[q])
+        q += 1
+    end
+    sh.larrays = keep
+end
