@@ -1,6 +1,8 @@
-use "std -> fs"        from "fs"
+using: 2027
+
+get [std::fs] from [*]
 mod util
-mod vars
+mod state
 struct HshConfig is
     pub history_limit: int
     pub default_theme: string
@@ -14,6 +16,7 @@ struct HshConfig is
     pub confirm_dangerous: bool
     pub deny_commands: [string]
     pub auto_chmod: bool
+    pub edit_vi: bool
 end
 
 pub fn config_default() -> HshConfig is
@@ -22,14 +25,8 @@ pub fn config_default() -> HshConfig is
         errexit: false, xtrace: false, nounset: false,
         show_duration: true, show_exit_code: true,
         show_hidden: false, max_completions: 20,
-        confirm_dangerous: true, deny_commands: [], auto_chmod: true,
+        confirm_dangerous: true, deny_commands: [], auto_chmod: true, edit_vi: false,
     }
-end
-
-struct ConfigResult is
-    pub v: any            ;; vars::ShellVars
-    pub aliases: any       ;; hashmap
-    pub cfg: HshConfig
 end
 
 fn apply_bool_key(mut cfg: HshConfig, key: string, value: string) -> HshConfig is
@@ -50,6 +47,7 @@ fn apply_shell_key(mut cfg: HshConfig, key: string, value: string) -> HshConfig 
         if util::is_all_digits(value) is cfg.history_limit = value.parse_int() end
     end
     if key == "default_theme" is cfg.default_theme = value end
+    if key == "edit_mode" is cfg.edit_vi = value == "vi" end
     cfg = apply_bool_key(cfg, key, value)
     return cfg
 end
@@ -69,7 +67,14 @@ end
 
 fn apply_safety_key(mut cfg: HshConfig, key: string, value: string) -> HshConfig is
     if key == "deny_commands" is
-        cfg.deny_commands = value.split(",")
+        let parts: [string] = value.split(",")
+        let mut out: [string] = []
+        let mut i: int = 0
+        while i < parts.len() is
+            if parts[i].trim() != "" is out.push(parts[i].trim()) end
+            i += 1
+        end
+        cfg.deny_commands = out
     end
     cfg = apply_bool_key(cfg, key, value)
     return cfg
@@ -80,60 +85,39 @@ fn apply_scripts_key(mut cfg: HshConfig, key: string, value: string) -> HshConfi
     return cfg
 end
 
-pub fn load_hshrc(mut v: any, mut aliases: any, path: string) -> ConfigResult is
-    let mut cfg = config_default()
-    if !fs::exists(path) is
-        return ConfigResult { v: v, aliases: aliases, cfg: cfg }
-    end
-    let lines = fs::read_lines(path)
-    let mut section = ""
-    let mut i = 0
+pub fn load_hshrc(sh: &mut state::Shell, path: string) -> HshConfig is
+    let mut cfg: HshConfig = config_default()
+    if !fs::exists(path) is return cfg end
+    let lines: [string] = fs::read_lines(path)
+    let mut section: string = ""
+    let mut i: int = 0
     while i < lines.len() is
-        let cur = i
-        i = i + 1
-        let line = lines[cur].trim()
-        let mut skip = false
-        if line == "" is skip = true end
-        if !skip is
-            if line.starts_with("#") is skip = true end
+        let line: string = lines[i].trim()
+        i += 1
+        if line == "" || line.starts_with("#") || line.starts_with(";;") is continue end
+        if line.starts_with("[") && line.ends_with("]") is
+            section = line[1..line.len() - 1].trim()
+            continue
         end
-        if !skip is
-            if line.starts_with(";;") is skip = true end
-        end
-        if !skip is
-            if line.starts_with("[") is
-                if line.ends_with("]") is
-                    section = line[1..line.len() - 1].trim()
-                    skip = true
-                end
-            end
-        end
-        if !skip is
-            let eq = line.index_of("=")
-            if eq >= 0 is
-                let key = line[0..eq].trim()
-                let value = util::strip_quotes(line[eq + 1..line.len()])
-                if section == "env" is
-                    v = vars::vars_export(v, key, value)
-                end
-                if section == "aliases" is
-                    aliases = vars::alias_set(aliases, key, value)
-                end
-                if section == "shell" is cfg = apply_shell_key(cfg, key, value) end
-                if section == "prompt" is cfg = apply_prompt_key(cfg, key, value) end
-                if section == "completion" is cfg = apply_completion_key(cfg, key, value) end
-                if section == "safety" is cfg = apply_safety_key(cfg, key, value) end
-                if section == "scripts" is cfg = apply_scripts_key(cfg, key, value) end
-            end
-        end
+        let eq: int = line.index_of("=")
+        if eq < 0 is continue end
+        let key: string = line[0..eq].trim()
+        let value: string = util::strip_quotes(line[eq + 1..line.len()].trim())
+        if section == "env" is state::export_var(sh, key, value) end
+        if section == "aliases" is state::set_alias(sh, key, value) end
+        if section == "shell" is cfg = apply_shell_key(cfg, key, value) end
+        if section == "prompt" is cfg = apply_prompt_key(cfg, key, value) end
+        if section == "completion" is cfg = apply_completion_key(cfg, key, value) end
+        if section == "safety" is cfg = apply_safety_key(cfg, key, value) end
+        if section == "scripts" is cfg = apply_scripts_key(cfg, key, value) end
     end
-    return ConfigResult { v: v, aliases: aliases, cfg: cfg }
+    return cfg
 end
 
 ;; Same default content (sections/keys/comments) as the original's
 ;; `DEFAULT_HSHRC`, minus the hint/path-cache JSON file settings
-;; (those belong to `smarthints.h#`/`path_cache.h#`, which persist
-;; their own state directly rather than reading it back out of the
+;; (the original kept those in separate
+;; state files rather than reading them back out of the
 ;; config file, so there's nothing here for those keys to configure).
 pub fn default_hshrc_text() -> string is
     let mut s = ""
@@ -145,6 +129,7 @@ pub fn default_hshrc_text() -> string is
     s = s + "history_limit  = 10000\n"
     s = s + "errexit        = false\n"
     s = s + "xtrace         = false\n"
+    s = s + "edit_mode      = \"emacs\"   # albo \"vi\"\n"
     s = s + "nounset        = false\n\n"
     s = s + "[prompt]\n"
     s = s + "show_duration  = true\n"
