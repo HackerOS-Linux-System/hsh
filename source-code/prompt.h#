@@ -1,5 +1,7 @@
-use "std -> sys"        from "sys"
-use "std -> conv"       from "conv"
+using: 2027
+
+get [std::sys] from [*]
+get [std::conv] from [*]
 mod util
 mod theme
 mod git_info
