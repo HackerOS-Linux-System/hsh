@@ -1,0 +1,144 @@
+using: 2027
+;; hsh :: cond — `[[ wyrażenie ]]` (bez dzielenia na słowa i globów).
+
+mod sys
+mod state
+mod expand
+mod arith
+
+struct C is
+    w: [string]
+    i: int
+    err: string
+    skip: int       ;; >0: tylko parsujemy (skrócone && i ||)
+end
+
+fn at(c: &mut C) -> string is
+    if c.i >= c.w.len() is return "" end
+    return c.w[c.i]
+end
+
+fn is_unary(s: string) -> bool is
+    return s.len() == 2 && s.starts_with("-") && "nzefdrwxsLhv".contains(s[1..2])
+end
+
+fn is_binary(s: string) -> bool is
+    return s == "==" || s == "=" || s == "!=" || s == "=~" || s == "<" || s == ">" || s == "-eq" || s == "-ne" || s == "-lt" || s == "-le" || s == "-gt" || s == "-ge" || s == "-nt" || s == "-ot"
+end
+
+fn num(sh: &mut state::Shell, c: &mut C, word: string) -> int is
+    let (v, err) = arith::eval(sh, expand::single(sh, word))
+    if err != "" is c.err = err end
+    return v
+end
+
+fn unary(sh: &mut state::Shell, op: string, word: string) -> bool is
+    let v: string = expand::single(sh, word)
+    if op == "-n" is return v != "" end
+    if op == "-z" is return v == "" end
+    if op == "-v" is return state::has_var(sh, v) end
+    return sys::test_file(op[1..2], v)
+end
+
+fn binary(sh: &mut state::Shell, c: &mut C, l: string, op: string, r: string) -> bool is
+    if op == "-eq" || op == "-ne" || op == "-lt" || op == "-le" || op == "-gt" || op == "-ge" is
+        let a: int = num(sh, c, l)
+        let b: int = num(sh, c, r)
+        if op == "-eq" is return a == b end
+        if op == "-ne" is return a != b end
+        if op == "-lt" is return a < b end
+        if op == "-le" is return a <= b end
+        if op == "-gt" is return a > b end
+        return a >= b
+    end
+    let left: string = expand::single(sh, l)
+    if op == "=~" is
+        let (ok, groups, bad) = sys::regex(expand::regex_pattern(sh, r), left)
+        if bad is
+            c.err = "błędne wyrażenie regularne"
+            return false
+        end
+        if state::new_array(sh, "BASH_REMATCH", false) is
+            let mut i: int = 0
+            while i < groups.len() is
+                state::set_elem(sh, "BASH_REMATCH", to_string(i), groups[i])
+                i += 1
+            end
+        end
+        return ok
+    end
+    if op == "==" || op == "=" is return sys::fnmatch(expand::pattern(sh, r), left) end
+    if op == "!=" is return !sys::fnmatch(expand::pattern(sh, r), left) end
+    let right: string = expand::single(sh, r)
+    if op == "-nt" is return sys::newer(left, right) end
+    if op == "-ot" is return sys::newer(right, left) end
+    if op == "<" is return sys::compare(left, right) < 0 end
+    return sys::compare(left, right) > 0
+end
+
+fn primary(sh: &mut state::Shell, c: &mut C) -> bool is
+    let w: string = at(c)
+    if w == "" is
+        c.err = "[[: niepełne wyrażenie"
+        return false
+    end
+    c.i += 1
+    if w == "!" is return !primary(sh, c) end
+    if w == "(" is
+        let v: bool = either(sh, c)
+        if at(c) == ")" is c.i += 1 else is c.err = "[[: brak `)`" end
+        return v
+    end
+    if is_binary(at(c)) && c.i + 1 < c.w.len() is
+        let op: string = c.w[c.i]
+        let r: string = c.w[c.i + 1]
+        c.i += 2
+        if c.skip > 0 is return false end
+        return binary(sh, c, w, op, r)
+    end
+    if is_unary(w) && at(c) != "" && at(c) != "&&" && at(c) != "||" && at(c) != ")" is
+        let r: string = c.w[c.i]
+        c.i += 1
+        if c.skip > 0 is return false end
+        return unary(sh, w, r)
+    end
+    if c.skip > 0 is return false end
+    return expand::single(sh, w) != ""
+end
+
+fn both(sh: &mut state::Shell, c: &mut C) -> bool is
+    let mut v: bool = primary(sh, c)
+    while c.err == "" && at(c) == "&&" is
+        c.i += 1
+        if !v is c.skip += 1 end
+        let r: bool = primary(sh, c)
+        if !v is c.skip -= 1 end
+        v = v && r
+    end
+    return v
+end
+
+fn either(sh: &mut state::Shell, c: &mut C) -> bool is
+    let mut v: bool = both(sh, c)
+    while c.err == "" && at(c) == "||" is
+        c.i += 1
+        if v is c.skip += 1 end
+        let r: bool = both(sh, c)
+        if v is c.skip -= 1 end
+        v = v || r
+    end
+    return v
+end
+
+;; 0 = prawda, 1 = fałsz, 2 = błąd
+pub fn eval(sh: &mut state::Shell, words: [string]) -> int is
+    let mut c: C = C { w: words, i: 0, err: "", skip: 0 }
+    let v: bool = either(sh, &mut c)
+    if c.err == "" && c.i < c.w.len() is c.err = "[[: nieoczekiwane `" + c.w[c.i] + "`" end
+    if c.err != "" is
+        sys::err_line("hsh: " + c.err)
+        return 2
+    end
+    if v is return 0 end
+    return 1
+end
