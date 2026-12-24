@@ -1,0 +1,6 @@
+-e	zakończ przy błędzie
+-u	błąd przy braku zmiennej
+-x	pokazuj polecenia
+-o	opcja po nazwie
+
+[pipefail errexit vi emacs]
