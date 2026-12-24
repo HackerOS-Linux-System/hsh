@@ -1,0 +1,751 @@
+using: 2027
+;; hsh :: expand — tylda, $VAR, ${...}, $(...), $((...)), cudzysłowy, IFS, glob.
+
+mod sys
+mod state
+mod lex
+mod arith
+mod run
+
+struct Acc is
+    fields: [string]
+    cur: string
+    pat: string       ;; to samo co `cur`, ale z `\` przed cytowanymi metaznakami
+    active: bool
+    wild: bool
+    split: bool       ;; false: bez dzielenia na pola i bez globów
+    re: bool          ;; cytowane znaki uciekamy jak w ERE (`=~`)
+end
+
+fn new_acc(split: bool) -> Acc is
+    let f: [string] = []
+    return Acc { fields: f, cur: "", pat: "", active: false, wild: false, split: split, re: false }
+end
+
+fn escape_pat(s: string) -> string is
+    if !s.contains("*") && !s.contains("?") && !s.contains("[") && !s.contains("\\") is return s end
+    return s.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[")
+end
+
+fn escape_re(s: string) -> string is
+    let meta: string = "\\.^$*+?()[]|" + sys::chr(123) + sys::chr(125)
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < s.len() is
+        if meta.contains(s[i..i + 1]) is out = out + "\\" end
+        out = out + s[i..i + 1]
+        i += 1
+    end
+    return out
+end
+
+fn quoted(a: &mut Acc, s: string) is
+    a.cur = a.cur + s
+    if a.re is a.pat = a.pat + escape_re(s) else is a.pat = a.pat + escape_pat(s) end
+    a.active = true
+end
+
+fn literal(a: &mut Acc, c: string) is
+    a.cur = a.cur + c
+    a.pat = a.pat + c
+    a.active = true
+    if c == "*" || c == "?" || c == "[" is a.wild = true end
+end
+
+fn finish(a: &mut Acc) is
+    if a.active is
+        let mut matched: bool = false
+        if a.wild && a.split is
+            let m: [string] = sys::glob(a.pat, false)
+            let mut i: int = 0
+            while i < m.len() is
+                a.fields.push(m[i])
+                matched = true
+                i += 1
+            end
+        end
+        if !matched is a.fields.push(a.cur) end
+    end
+    a.cur = ""
+    a.pat = ""
+    a.active = false
+    a.wild = false
+end
+
+;; wynik rozwinięcia bez cudzysłowów: dzielony wg IFS
+fn unquoted(sh: &mut state::Shell, a: &mut Acc, s: string) is
+    if !a.split is
+        ;; wynik $var bez cudzysłowów pozostaje wzorcem
+        a.cur = a.cur + s
+        a.pat = a.pat + s
+        a.active = true
+        return
+    end
+    let mut ifs: string = " \t\n"
+    if state::has_var(sh, "IFS") is ifs = state::get(sh, "IFS") end
+    let mut i: int = 0
+    while i < s.len() is
+        let c: string = s[i..i + 1]
+        if ifs != "" && ifs.contains(c) is finish(a) else is literal(a, c) end
+        i += 1
+    end
+end
+
+fn home_of(sh: &mut state::Shell, w: string, a: &mut Acc) -> int is
+    if w == "~" || w.starts_with("~/") is
+        quoted(a, state::get(sh, "HOME"))
+        return 1
+    end
+    return 0
+end
+
+fn name_end(w: string, i: int) -> int is
+    let mut j: int = i
+    while j < w.len() && state::is_name("_" + w[j..j + 1]) == false && state::is_name(w[i..j + 1]) is j += 1 end
+    while j < w.len() && state::is_name(w[i..j + 1]) is j += 1 end
+    return j
+end
+
+fn param(sh: &mut state::Shell, name: string) -> (string, bool) is
+    if name == "?" is return (to_string(sh.status), true) end
+    if name == "$" is return (to_string(sh.pid), true) end
+    if name == "!" is
+        if sh.last_bg == 0 is return ("", false) end
+        return (to_string(sh.last_bg), true)
+    end
+    if name == "#" is return (to_string(sh.args.len()), true) end
+    if name == "0" is return (sh.arg0, true) end
+    if name == "@" || name == "*" is return (sh.args.join(" "), sh.args.len() > 0) end
+    if state::is_number(name) is
+        let n: int = name.parse_int()
+        if n >= 1 && n <= sh.args.len() is return (sh.args[n - 1], true) end
+        return ("", false)
+    end
+    return (state::get(sh, name), state::has_var(sh, name))
+end
+
+fn unbound(sh: &mut state::Shell, name: string) is
+    sys::err_line("hsh: " + name + ": niezdefiniowana zmienna")
+    sh.status = 1
+    sh.abort = true
+    if !sh.interactive is sh.running = false end
+end
+
+fn trim_match(value: string, pat: string, prefix: bool, longest: bool) -> string is
+    let n: int = value.len()
+    let mut k: int = 0
+    while k <= n is
+        let mut len: int = k
+        if longest is len = n - k end
+        if prefix is
+            if sys::fnmatch(pat, value[0..len]) is return value[len..n] end
+        else is
+            if sys::fnmatch(pat, value[n - len..n]) is return value[0..n - len] end
+        end
+        k += 1
+    end
+    return value
+end
+
+;; `}` -> indeks `]` pasującego do `[` na pozycji `i`
+fn bracket_end(s: string, i: int) -> int is
+    let mut depth: int = 0
+    let mut j: int = i
+    while j < s.len() is
+        let c: string = s[j..j + 1]
+        if c == "[" is depth += 1 end
+        if c == "]" is
+            depth -= 1
+            if depth == 0 is return j end
+        end
+        j += 1
+    end
+    return -1
+end
+
+fn name_len(body: string) -> int is
+    let mut e: int = 0
+    while e < body.len() && state::is_name("_" + body[0..e + 1]) is e += 1 end
+    return e
+end
+
+fn number(sh: &mut state::Shell, expr: string) -> int is
+    let (v, err) = arith::eval(sh, single(sh, expr))
+    if err != "" is
+        sys::err_line("hsh: " + err)
+        sh.status = 1
+        sh.abort = true
+    end
+    return v
+end
+
+fn key_of(sh: &mut state::Shell, name: string, index: string) -> string is
+    let n: int = state::find_array(sh, name)
+    if n >= 0 && sh.arrays[n].assoc is return single(sh, index) end
+    return to_string(number(sh, index))
+end
+
+;; `${a[@]}`, `${!a[@]}`, `${@:2}`, `${a[*]:1:2}` -> (czy lista, elementy, czy `*`)
+pub fn list_ref(sh: &mut state::Shell, body: string) -> (bool, [string], bool) is
+    let none: [string] = []
+    let mut rest: string = body
+    let keys: bool = rest.starts_with("!")
+    if keys is rest = rest[1..rest.len()] end
+    let mut items: [string] = []
+    let mut star: bool = false
+    if rest.starts_with("@") || rest.starts_with("*") is
+        if keys is return (false, none, false) end
+        star = rest.starts_with("*")
+        items = sh.args
+        rest = rest[1..rest.len()]
+        if rest.starts_with(":") is
+            ;; `${@:0}` obejmuje $0
+            let mut all: [string] = [sh.arg0]
+            let mut i: int = 0
+            while i < items.len() is
+                all.push(items[i])
+                i += 1
+            end
+            items = all
+        end
+    else is
+        let e: int = name_len(rest)
+        if e == 0 || e >= rest.len() || rest[e..e + 1] != "[" is return (false, none, false) end
+        let close: int = bracket_end(rest, e)
+        if close != e + 2 is return (false, none, false) end
+        let idx: string = rest[e + 1..e + 2]
+        if idx != "@" && idx != "*" is return (false, none, false) end
+        star = idx == "*"
+        let name: string = rest[0..e]
+        if keys is items = state::array_keys(sh, name) else is items = state::array_values(sh, name) end
+        rest = rest[close + 1..rest.len()]
+    end
+    if rest == "" is return (true, items, star) end
+    if rest.starts_with("/") || rest.starts_with("#") || rest.starts_with("%") is
+        ;; operator stosowany do każdego elementu
+        let op: string = rest[0..1]
+        let mut arg: string = rest[1..rest.len()]
+        let longest: bool = op != "/" && arg.starts_with(op)
+        if longest is arg = arg[1..arg.len()] end
+        let mut mapped: [string] = []
+        let mut k: int = 0
+        while k < items.len() is
+            if op == "/" is mapped.push(replace_match(sh, items[k], arg))
+            else is mapped.push(trim_match(items[k], pattern(sh, arg), op == "#", longest)) end
+            k += 1
+        end
+        return (true, mapped, star)
+    end
+    if !rest.starts_with(":") is return (false, none, false) end
+    let (from, count) = slice_bounds(sh, rest[1..rest.len()], items.len())
+    let mut out: [string] = []
+    let mut i: int = from
+    while i < from + count is
+        out.push(items[i])
+        i += 1
+    end
+    return (true, out, star)
+end
+
+;; "off" albo "off:len" -> (początek, liczba) przycięte do [0, total]
+fn slice_bounds(sh: &mut state::Shell, spec: string, total: int) -> (int, int) is
+    let colon: int = spec.index_of(":")
+    let mut a: string = spec
+    let mut b: string = ""
+    if colon >= 0 is
+        a = spec[0..colon]
+        b = spec[colon + 1..spec.len()]
+    end
+    let mut from: int = number(sh, a)
+    if from < 0 is from += total end
+    if from < 0 || from > total is return (0, 0) end
+    let mut count: int = total - from
+    if colon >= 0 is
+        let len: int = number(sh, b)
+        if len < 0 is count = total + len - from else is
+            if len < count is count = len end
+        end
+        if count < 0 is count = 0 end
+    end
+    return (from, count)
+end
+
+;; `${v/wzorzec/zamiana}`: `//` wszystkie, `/#` początek, `/%` koniec
+fn replace_match(sh: &mut state::Shell, v: string, spec: string) -> string is
+    let mut s: string = spec
+    let mut mode: string = ""
+    if s.starts_with("/") || s.starts_with("#") || s.starts_with("%") is
+        mode = s[0..1]
+        s = s[1..s.len()]
+    end
+    let mut cut: int = 0
+    while cut < s.len() && s[cut..cut + 1] != "/" is
+        if s[cut..cut + 1] == "\\" is cut += 2 else is cut += 1 end
+    end
+    if cut > s.len() is cut = s.len() end
+    let pat: string = pattern(sh, s[0..cut])
+    let mut rep: string = ""
+    if cut < s.len() is rep = single(sh, s[cut + 1..s.len()]) end
+    if pat == "" && mode != "#" && mode != "%" is return v end
+    let wild: bool = pat.contains("*") || pat.contains("?") || pat.contains("[") || pat.contains("\\")
+    let n: int = v.len()
+    if mode == "#" is
+        let mut len: int = n
+        while len >= 0 is
+            if sys::fnmatch(pat, v[0..len]) is return rep + v[len..n] end
+            len -= 1
+        end
+        return v
+    end
+    if mode == "%" is
+        let mut at: int = 0
+        while at <= n is
+            if sys::fnmatch(pat, v[at..n]) is return v[0..at] + rep end
+            at += 1
+        end
+        return v
+    end
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < n is
+        let mut hit: int = 0
+        if wild is
+            let mut len: int = n - i
+            while len > 0 && hit == 0 is
+                if sys::fnmatch(pat, v[i..i + len]) is hit = len end
+                len -= 1
+            end
+        else is
+            if i + pat.len() <= n && v[i..i + pat.len()] == pat is hit = pat.len() end
+        end
+        if hit > 0 is
+            out = out + rep
+            i += hit
+            if mode != "/" is return out + v[i..n] end
+        else is
+            out = out + v[i..i + 1]
+            i += 1
+        end
+    end
+    return out
+end
+
+;; liczba znaków UTF-8 i podłańcuch liczony w znakach
+fn chars(v: string) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = 0
+    let n: int = v.len()
+    while i < n is
+        let mut j: int = i + 1
+        while j < n && (sys::ord(v, j) & 192) == 128 is j += 1 end
+        out.push(v[i..j])
+        i = j
+    end
+    return out
+end
+
+;; zawartość `${...}`
+fn braced(sh: &mut state::Shell, body: string) -> (string, bool) is
+    let (is_list, items, _star) = list_ref(sh, body)
+    if is_list is return (items.join(" "), items.len() > 0) end
+    if body.len() > 1 && body.starts_with("#") is
+        let inner: string = body[1..body.len()]
+        let (l, it, _s) = list_ref(sh, inner)
+        if l is return (to_string(it.len()), true) end
+        let (v, _set) = braced(sh, inner)
+        return (to_string(chars(v).len()), true)
+    end
+    let mut e: int = 0
+    if body.len() > 0 && !state::is_name("_" + body[0..1]) is
+        e = 1
+    else is
+        e = name_len(body)
+    end
+    let name: string = body[0..e]
+    let mut rest: string = body[e..body.len()]
+    let mut v: string = ""
+    let mut is_set: bool = false
+    let mut key: string = ""
+    if rest.starts_with("[") && bracket_end(rest, 0) > 0 is
+        let close: int = bracket_end(rest, 0)
+        key = key_of(sh, name, rest[1..close])
+        let (got, ok) = state::elem(sh, name, key)
+        v = got
+        is_set = ok
+        rest = rest[close + 1..rest.len()]
+    else is
+        let (got, ok) = param(sh, name)
+        v = got
+        is_set = ok
+    end
+    if rest == "" is
+        if !is_set && sh.nounset is unbound(sh, name) end
+        return (v, true)
+    end
+    let colon: bool = rest.starts_with(":")
+    if colon is rest = rest[1..rest.len()] end
+    if rest == "" is return (v, true) end
+    let op: string = rest[0..1]
+    if colon && op != "-" && op != "=" && op != "+" && op != "?" is
+        let letters: [string] = chars(v)
+        let (from, count) = slice_bounds(sh, rest, letters.len())
+        let mut out: string = ""
+        let mut i: int = from
+        while i < from + count is
+            out = out + letters[i]
+            i += 1
+        end
+        return (out, true)
+    end
+    let missing: bool = !is_set || (colon && v == "")
+    if op == "-" is
+        if missing is return (single(sh, rest[1..rest.len()]), true) end
+        return (v, true)
+    end
+    if op == "=" is
+        if missing is
+            let d: string = single(sh, rest[1..rest.len()])
+            if key != "" is state::set_elem(sh, name, key, d) else is state::set(sh, name, d) end
+            return (d, true)
+        end
+        return (v, true)
+    end
+    if op == "+" is
+        if missing is return ("", true) end
+        return (single(sh, rest[1..rest.len()]), true)
+    end
+    if op == "?" is
+        if missing is
+            let mut msg: string = single(sh, rest[1..rest.len()])
+            if msg == "" is msg = "brak wartości" end
+            sys::err_line("hsh: " + name + ": " + msg)
+            sh.status = 1
+            sh.abort = true
+            if !sh.interactive is sh.running = false end
+        end
+        return (v, true)
+    end
+    if op == "/" is return (replace_match(sh, v, rest[1..rest.len()]), true) end
+    if op == "#" || op == "%" is
+        let mut longest: bool = false
+        let mut p: string = rest[1..rest.len()]
+        if p.starts_with(op) is
+            longest = true
+            p = p[1..p.len()]
+        end
+        return (trim_match(v, pattern(sh, p), op == "#", longest), true)
+    end
+    sys::err_line("hsh: nieobsługiwane rozwinięcie: " + body)
+    sh.status = 1
+    return ("", true)
+end
+
+;; `w[i]` == `$` lub `` ` ``. Zwraca (indeks za rozwinięciem, wartość, czy to rozwinięcie).
+fn dollar(sh: &mut state::Shell, w: string, i: int) -> (int, string, bool) is
+    let n: int = w.len()
+    if w[i..i + 1] == "`" is
+        let e: int = lex::skip_quoted(w, i)
+        if e < 0 is return (i + 1, "`", false) end
+        return (e, run::capture(sh, w[i + 1..e - 1]), true)
+    end
+    if i + 1 >= n is return (i + 1, "$", false) end
+    let c: string = w[i + 1..i + 2]
+    if c == "(" is
+        let e: int = lex::skip_group(w, i + 1)
+        if e < 0 is return (i + 1, "$", false) end
+        if i + 2 < n && w[i + 2..i + 3] == "(" && w[e - 2..e] == "))" is
+            let inner: string = single(sh, w[i + 3..e - 2])
+            let (v, err) = arith::eval(sh, inner)
+            if err != "" is
+                sys::err_line("hsh: " + err)
+                sh.status = 1
+                sh.abort = true
+                return (e, "", true)
+            end
+            return (e, to_string(v), true)
+        end
+        return (e, run::capture(sh, w[i + 2..e - 1]), true)
+    end
+    if c == sys::chr(123) is
+        let e: int = lex::skip_group(w, i + 1)
+        if e < 0 is return (i + 1, "$", false) end
+        let (v, _ok) = braced(sh, w[i + 2..e - 1])
+        return (e, v, true)
+    end
+    let mut e: int = i + 1
+    if c == "?" || c == "$" || c == "!" || c == "#" || c == "@" || c == "*" || state::is_number(c) is
+        e = i + 2
+    else is
+        while e < n && state::is_name(w[i + 1..e + 1]) is e += 1 end
+    end
+    if e == i + 1 is return (i + 1, "$", false) end
+    let name: string = w[i + 1..e]
+    let (v, is_set) = param(sh, name)
+    if !is_set && sh.nounset && name != "@" && name != "*" is unbound(sh, name) end
+    return (e, v, true)
+end
+
+;; czy w `s[i]` zaczyna się `$@` / `${...[@]}` (lista rozpadająca się na pola)
+fn split_ref(sh: &mut state::Shell, s: string, i: int) -> (int, [string]) is
+    let none: [string] = []
+    let n: int = s.len()
+    if s[i..i + 1] != "$" || i + 1 >= n is return (0, none) end
+    if s[i + 1..i + 2] == "@" is return (i + 2, sh.args) end
+    if s[i + 1..i + 2] != sys::chr(123) is return (0, none) end
+    let e: int = lex::skip_group(s, i + 1)
+    if e < 0 is return (0, none) end
+    let (ok, items, star) = list_ref(sh, s[i + 2..e - 1])
+    if !ok || star is return (0, none) end
+    return (e, items)
+end
+
+;; wnętrze "..." (oraz treść heredoca, gdy `heredoc`)
+fn double_quoted(sh: &mut state::Shell, a: &mut Acc, s: string, heredoc: bool) is
+    let n: int = s.len()
+    let mut i: int = 0
+    let mut run_start: int = 0
+    while i < n is
+        let c: string = s[i..i + 1]
+        if c == "\\" && i + 1 < n is
+            let d: string = s[i + 1..i + 2]
+            if d == "$" || d == "`" || d == "\\" || d == "\n" || (d == "\"" && !heredoc) is
+                quoted(a, s[run_start..i])
+                if d != "\n" is quoted(a, d) end
+                i += 2
+                run_start = i
+            else is
+                i += 2
+            end
+        elsif c == "$" || c == "`" is
+            if i > run_start is quoted(a, s[run_start..i]) end
+            let (end_at, items) = split_ref(sh, s, i)
+            if a.split && end_at > 0 is
+                let mut k: int = 0
+                while k < items.len() is
+                    if k > 0 is finish(a) end
+                    quoted(a, items[k])
+                    k += 1
+                end
+                i = end_at
+            else is
+                let (e, v, _x) = dollar(sh, s, i)
+                quoted(a, v)
+                i = e
+            end
+            run_start = i
+        else is
+            i += 1
+        end
+    end
+    if run_start < n is quoted(a, s[run_start..n]) end
+end
+
+fn walk(sh: &mut state::Shell, a: &mut Acc, w: string) is
+    let n: int = w.len()
+    let mut i: int = home_of(sh, w, a)
+    while i < n is
+        let c: string = w[i..i + 1]
+        if c == "\\" is
+            if i + 1 < n is
+                if w[i + 1..i + 2] != "\n" is quoted(a, w[i + 1..i + 2]) end
+            end
+            i += 2
+        elsif c == "'" is
+            let e: int = lex::skip_quoted(w, i)
+            if e < 0 is
+                literal(a, c)
+                i += 1
+            else is
+                quoted(a, w[i + 1..e - 1])
+                i = e
+            end
+        elsif c == "\"" is
+            let e: int = lex::skip_quoted(w, i)
+            if e < 0 is
+                literal(a, c)
+                i += 1
+            else is
+                let inner: string = w[i + 1..e - 1]
+                let mut only_at: bool = false
+                if inner.ends_with("@") || inner.ends_with("]" + sys::chr(125)) is
+                    let (end_at, items) = split_ref(sh, inner, 0)
+                    only_at = end_at == inner.len() && items.len() == 0
+                end
+                if !only_at is quoted(a, "") end
+                double_quoted(sh, a, inner, false)
+                i = e
+            end
+        elsif c == "$" || c == "`" is
+            let (e, v, was) = dollar(sh, w, i)
+            if was is unquoted(sh, a, v) else is literal(a, v) end
+            i = e
+        else is
+            literal(a, c)
+            i += 1
+        end
+    end
+end
+
+;; `{a,b}` i `{1..5}` / `{a..e}` — przed wszystkimi innymi rozwinięciami
+fn braces(w: string, out: &mut [string]) is
+    let n: int = w.len()
+    let mut i: int = 0
+    while i < n is
+        let c: string = w[i..i + 1]
+        if c == "\\" is
+            i += 2
+        elsif c == "'" || c == "\"" || c == "`" is
+            let k: int = lex::skip_quoted(w, i)
+            if k < 0 is break end
+            i = k
+        elsif c == "$" && i + 1 < n && (w[i + 1..i + 2] == "(" || w[i + 1..i + 2] == sys::chr(123)) is
+            let k: int = lex::skip_group(w, i + 1)
+            if k < 0 is break end
+            i = k
+        elsif c == sys::chr(123) is
+            let k: int = lex::skip_group(w, i)
+            if k > 0 is
+                let choices: [string] = alternatives(w[i + 1..k - 1])
+                if choices.len() > 0 is
+                    let mut j: int = 0
+                    while j < choices.len() is
+                        braces(w[0..i] + choices[j] + w[k..n], out)
+                        j += 1
+                    end
+                    return
+                end
+            end
+            i += 1
+        else is
+            i += 1
+        end
+    end
+    out.push(w)
+end
+
+fn alternatives(body: string) -> [string] is
+    let mut out: [string] = []
+    let n: int = body.len()
+    let mut depth: int = 0
+    let mut start: int = 0
+    let mut i: int = 0
+    while i < n is
+        let c: string = body[i..i + 1]
+        if c == "\\" is
+            i += 2
+            continue
+        end
+        if c == "'" || c == "\"" is
+            let k: int = lex::skip_quoted(body, i)
+            if k > 0 is
+                i = k
+                continue
+            end
+        end
+        if c == sys::chr(123) is depth += 1 end
+        if c == sys::chr(125) is depth -= 1 end
+        if c == "," && depth == 0 is
+            out.push(body[start..i])
+            start = i + 1
+        end
+        i += 1
+    end
+    if out.len() > 0 is
+        out.push(body[start..n])
+        return out
+    end
+    let dots: int = body.index_of("..")
+    if dots <= 0 is return out end
+    let a: string = body[0..dots]
+    let mut b: string = body[dots + 2..n]
+    let mut step: int = 1
+    let more: int = b.index_of("..")
+    if more > 0 is
+        let st: string = b[more + 2..b.len()]
+        if !state::is_number(st) is return out end
+        step = st.parse_int()
+        if step < 0 is step = 0 - step end
+        if step == 0 is step = 1 end
+        b = b[0..more]
+    end
+    let letters: bool = a.len() == 1 && b.len() == 1 && !state::is_number(a) && !state::is_number(b)
+    if !letters && (!state::is_number(a) || !state::is_number(b)) is return out end
+    let mut x: int = 0
+    let mut y: int = 0
+    if letters is
+        x = sys::ord(a, 0)
+        y = sys::ord(b, 0)
+    else is
+        x = a.parse_int()
+        y = b.parse_int()
+    end
+    if y - x > 100000 || x - y > 100000 is return out end
+    ;; `{01..10}` zachowuje zera wiodące
+    let mut pad: int = 0
+    if !letters && (a.starts_with("0") && a.len() > 1 || b.starts_with("0") && b.len() > 1) is
+        pad = a.len()
+        if b.len() > pad is pad = b.len() end
+    end
+    let mut dir: int = step
+    if y < x is dir = 0 - step end
+    while (dir > 0 && x <= y) || (dir < 0 && x >= y) is
+        if letters is
+            out.push(sys::chr(x))
+        else is
+            let mut t: string = to_string(x)
+            while t.len() < pad is t = "0" + t end
+            out.push(t)
+        end
+        x += dir
+    end
+    return out
+end
+
+;; słowo -> zero lub więcej argumentów
+pub fn words(sh: &mut state::Shell, list: [string]) -> [string] is
+    let mut a: Acc = new_acc(true)
+    let mut i: int = 0
+    while i < list.len() is
+        if list[i].contains(sys::chr(123)) is
+            let mut many: [string] = []
+            braces(list[i], &mut many)
+            let mut k: int = 0
+            while k < many.len() is
+                walk(sh, &mut a, many[k])
+                finish(&mut a)
+                k += 1
+            end
+        else is
+            walk(sh, &mut a, list[i])
+            finish(&mut a)
+        end
+        i += 1
+    end
+    return a.fields
+end
+
+;; słowo -> dokładnie jeden napis (przypisania, cele przekierowań, `case`)
+pub fn single(sh: &mut state::Shell, w: string) -> string is
+    let mut a: Acc = new_acc(false)
+    walk(sh, &mut a, w)
+    return a.cur
+end
+
+pub fn pattern(sh: &mut state::Shell, w: string) -> string is
+    let mut a: Acc = new_acc(false)
+    walk(sh, &mut a, w)
+    return a.pat
+end
+
+pub fn regex_pattern(sh: &mut state::Shell, w: string) -> string is
+    let mut a: Acc = new_acc(false)
+    a.re = true
+    walk(sh, &mut a, w)
+    return a.pat
+end
+
+pub fn heredoc(sh: &mut state::Shell, body: string) -> string is
+    let mut a: Acc = new_acc(false)
+    double_quoted(sh, &mut a, body, true)
+    return a.cur
+end
