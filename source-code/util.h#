@@ -1,4 +1,6 @@
-use "std -> env" from "env"
+using: 2027
+
+get [std::env] from [*]
 
 ;; `env::get` returns real `nil` (not `""`) for a variable that was
 ;; never set at all in this OS process, contradicting its own doc
@@ -178,8 +180,8 @@ end
 pub fn write_raw(s: string) is
     if s == "" is return end
     if s.ends_with("\n") is
-        write(s[0..s.len() - 1])
+        writeln(s[0..s.len() - 1])
     else is
-        write(s)
+        writeln(s)
     end
 end
