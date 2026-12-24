@@ -1,0 +1,252 @@
+using: 2027
+;; hsh :: complete — Tab: komendy, zmienne, pliki oraz reguły z plików
+;; `~/.config/hsh/completions/<polecenie>` (format: completions/README.md).
+
+mod sys
+mod state
+mod builtins
+mod run
+
+pub struct Result is
+    pub start: int
+    pub items: [string]
+    pub descs: [string]      ;; puste albo równoległe do `items`
+end
+
+fn plain(start: int, items: [string]) -> Result is
+    let none: [string] = []
+    return Result { start: start, items: items, descs: none }
+end
+
+fn matching(list: [string], prefix: string) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < list.len() is
+        if list[i].starts_with(prefix) && state::find(out, list[i]) < 0 is out.push(list[i]) end
+        i += 1
+    end
+    return out
+end
+
+;; wszystko, co może być pierwszym słowem (także do kolorowania)
+pub fn commands(sh: &mut state::Shell) -> [string] is
+    let mut out: [string] = builtins::names()
+    let mut i: int = 0
+    while i < sh.anames.len() is
+        out.push(sh.anames[i])
+        i += 1
+    end
+    i = 0
+    while i < sh.funcs.len() is
+        out.push(sh.funcs[i].name)
+        i += 1
+    end
+    let dirs: [string] = state::get(sh, "PATH").split(":")
+    i = 0
+    while i < dirs.len() is
+        if dirs[i] != "" is
+            let files: [string] = sys::glob(dirs[i] + "/*", false)
+            let mut j: int = 0
+            while j < files.len() is
+                let parts: [string] = files[j].split("/")
+                out.push(parts[parts.len() - 1])
+                j += 1
+            end
+        end
+        i += 1
+    end
+    return out
+end
+
+fn escape_name(s: string) -> string is
+    let bad: string = " '\"\\$&;|<>()*?[]#`!"
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < s.len() is
+        let c: string = s[i..i + 1]
+        if bad.contains(c) is out = out + "\\" end
+        out = out + c
+        i += 1
+    end
+    return out
+end
+
+fn files(sh: &mut state::Shell, word: string, dirs_only: bool) -> [string] is
+    let mut path: string = word.replace("\\", "")
+    let mut typed_home: bool = false
+    let home: string = state::get(sh, "HOME")
+    if path.starts_with("~/") is
+        path = home + path[1..path.len()]
+        typed_home = true
+    end
+    let pat: string = path.replace("*", "\\*").replace("?", "\\?").replace("[", "\\[") + "*"
+    let found: [string] = sys::glob(pat, true)
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < found.len() is
+        let f: string = found[i]
+        i += 1
+        if dirs_only && !f.ends_with("/") is continue end
+        if typed_home is
+            out.push("~/" + escape_name(f[home.len() + 1..f.len()]))
+        else is
+            out.push(escape_name(f))
+        end
+    end
+    return out
+end
+
+fn rules_for(sh: &mut state::Shell, cmd: string) -> string is
+    if cmd == "" || cmd.contains("/") || cmd.starts_with(".") is return "" end
+    let dirs: [string] = [state::get(sh, "HSH_COMPLETIONS"), state::get(sh, "HOME") + "/.config/hsh/completions", "/usr/share/hsh/completions"]
+    let mut i: int = 0
+    while i < dirs.len() is
+        let path: string = dirs[i] + "/" + cmd
+        if dirs[i] != "" && sys::is_file(path) is
+            let fd: int = sys::open_read(path)
+            let text: string = sys::read_all(fd)
+            sys::close(fd)
+            return text
+        end
+        i += 1
+    end
+    return ""
+end
+
+fn has_section(text: string, name: string) -> bool is
+    let lines: [string] = text.split("\n")
+    let mut i: int = 0
+    while i < lines.len() is
+        let l: string = lines[i].trim()
+        if l.starts_with("[") && l.ends_with("]") is
+            if state::find(l[1..l.len() - 1].split(" "), name) >= 0 is return true end
+        end
+        i += 1
+    end
+    return false
+end
+
+fn offer(r: &mut Result, item: string, desc: string, word: string) is
+    if !item.starts_with(word) || state::find(r.items, item) >= 0 is return end
+    ;; opcje pokazujemy dopiero po wpisaniu `-`
+    if item.starts_with("-") && !word.starts_with("-") is return end
+    r.items.push(item)
+    r.descs.push(desc)
+end
+
+;; kandydaci z sekcji `section` ("" = przed pierwszym nagłówkiem)
+fn from_rules(sh: &mut state::Shell, text: string, section: string, word: string, start: int) -> Result is
+    let mut r: Result = Result { start: start, items: state::empty(), descs: state::empty() }
+    let lines: [string] = text.split("\n")
+    let mut active: bool = section == ""
+    let mut i: int = 0
+    while i < lines.len() is
+        let l: string = lines[i].trim()
+        i += 1
+        if l == "" || l.starts_with("#") is continue end
+        if l.starts_with("[") && l.ends_with("]") is
+            active = state::find(l[1..l.len() - 1].split(" "), section) >= 0
+            continue
+        end
+        if !active is continue end
+        if l.starts_with("!") is
+            ;; wynik polecenia: jedna propozycja na linię, opcjonalnie "nazwa<TAB>opis"
+            let status: int = sh.status
+            let out: [string] = run::capture(sh, l[1..l.len()]).split("\n")
+            sh.status = status
+            sh.abort = false
+            let mut j: int = 0
+            while j < out.len() is
+                if out[j] != "" is
+                    let tab: int = out[j].index_of("\t")
+                    if tab > 0 is offer(&mut r, out[j][0..tab], out[j][tab + 1..out[j].len()], word)
+                    else is offer(&mut r, out[j], "", word) end
+                end
+                j += 1
+            end
+            continue
+        end
+        let mut cut: int = l.index_of("\t")
+        let two: int = l.index_of("  ")
+        if cut < 0 || (two >= 0 && two < cut) is cut = two end
+        if cut < 0 is offer(&mut r, l, "", word)
+        else is offer(&mut r, l[0..cut], l[cut..l.len()].trim(), word) end
+    end
+    return r
+end
+
+pub fn complete(sh: &mut state::Shell, before: string, known: [string]) -> Result is
+    ;; początek słowa i słowa bieżącego polecenia
+    let n: int = before.len()
+    let mut words: [string] = []
+    let mut start: int = 0
+    let mut i: int = 0
+    while i < n is
+        let c: string = before[i..i + 1]
+        if c == "\\" is
+            i += 2
+            continue
+        end
+        if c == " " || c == "\t" || c == "<" || c == ">" is
+            if i > start is words.push(before[start..i]) end
+            start = i + 1
+        elsif c == ";" || c == "|" || c == "&" || c == "(" || c == "\n" is
+            words = state::empty()
+            start = i + 1
+        end
+        i += 1
+    end
+    if start > n is start = n end
+    let word: string = before[start..n]
+
+    if word.starts_with("$") is
+        let mut vars: [string] = ["$HOME", "$PATH", "$PWD", "$OLDPWD", "$USER", "$SHELL", "$TERM", "$EDITOR"]
+        let mut k: int = 0
+        while k < sh.vnames.len() is
+            vars.push("$" + sh.vnames[k])
+            k += 1
+        end
+        return plain(start, matching(vars, word))
+    end
+
+    while words.len() > 0 && (words[0] == "sudo" || words[0] == "doas" || words[0] == "time" || words[0] == "nohup" || words[0] == "then" || words[0] == "do") is
+        words = words[1..words.len()]
+    end
+
+    if words.len() == 0 && !word.contains("/") && !word.starts_with("~") is
+        return plain(start, matching(known, word))
+    end
+
+    ;; alias `gco` = `git checkout` korzysta z reguł gita
+    if words.len() > 0 is
+        let a: int = state::find(sh.anames, words[0])
+        if a >= 0 is
+            let mut full: [string] = sh.avals[a].split(" ")
+            let mut k: int = 1
+            while k < words.len() is
+                full.push(words[k])
+                k += 1
+            end
+            words = full
+        end
+    end
+
+    let mut cmd: string = ""
+    if words.len() > 0 is cmd = words[0] end
+    let text: string = rules_for(sh, cmd)
+    if text != "" is
+        let mut sub: string = ""
+        let mut k: int = 1
+        while k < words.len() && sub == "" is
+            if !words[k].starts_with("-") is sub = words[k] end
+            k += 1
+        end
+        let mut r: Result = plain(start, state::empty())
+        if sub != "" && has_section(text, sub) is r = from_rules(sh, text, sub, word, start)
+        elsif sub == "" is r = from_rules(sh, text, "", word, start) end
+        if r.items.len() > 0 is return r end
+    end
+
+    let dirs_only: bool = cmd == "cd" || cmd == "pushd" || cmd == "rmdir"
+    return plain(start, files(sh, word, dirs_only))
+end
