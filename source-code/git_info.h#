@@ -1,76 +1,161 @@
-use "std -> process" from "proc"
-mod util
-struct GitInfo is
-    pub branch: string    ;; "" means "not in a git repo / no branch"
+using: 2027
+;; hsh :: git_info — `git status` w tle. Prompt czeka najwyżej chwilę; wolniejszy
+;; wynik dorysowuje się sam, a po 5 s git jest zabijany (SIGALRM).
+
+mod sys
+
+pub struct GitInfo is
+    pub branch: string    ;; "" = poza repozytorium
     pub dirty: bool
     pub ahead: int
     pub behind: int
 end
 
-fn git_short_hash() -> string is
-    let out = proc::run_args("git", ["rev-parse", "--short", "HEAD"]).trim()
-    if out.contains("fatal") is return "" end
-    return out
+pub struct Watch is
+    pub fd: int           ;; -1 = nic nie działa
+    pub pid: int
+    pub root: string      ;; repozytorium, dla którego działa proces
+    pub text: string
+    pub known_root: string
+    pub info: GitInfo
 end
 
-fn git_ahead_behind() -> (int, int) is
-    let out = proc::run_args("git", ["rev-list", "--left-right", "--count", "@" + "{{u}}...HEAD"]).trim()
-    if out == "" is return (0, 0) end
-    if out.contains("fatal") is return (0, 0) end
-    let parts = out.split(" ")
-    if parts.len() != 2 is return (0, 0) end
-    let mut behind = 0
-    let mut ahead = 0
-    if util::is_all_digits(parts[0]) is behind = parts[0].parse_int() end
-    if util::is_all_digits(parts[1]) is ahead = parts[1].parse_int() end
-    return (ahead, behind)
+fn nothing() -> GitInfo is return GitInfo { branch: "", dirty: false, ahead: 0, behind: 0 } end
+
+pub fn new_watch() -> Watch is
+    return Watch { fd: -1, pid: 0, root: "", text: "", known_root: "", info: nothing() }
 end
 
-;; Fetches everything the prompt needs in one call. `GitInfo.branch ==
-;; ""` means "don't render a git segment at all" (not in a repo).
-pub fn git_fetch_info() -> GitInfo is
-    let branch_out = proc::run_args("git", ["rev-parse", "--abbrev-ref", "HEAD"]).trim()
-    let is_repo = !branch_out.contains("fatal") && !branch_out.contains("not a git repository") && branch_out != ""
-    if !is_repo is
-        return GitInfo { branch: "", dirty: false, ahead: 0, behind: 0 }
+fn repo_root() -> string is
+    let mut dir: string = sys::cwd()
+    while dir != "" is
+        if sys::is_dir(dir + "/.git") || sys::is_file(dir + "/.git") is return dir end
+        let mut i: int = dir.len() - 1
+        while i > 0 && dir[i..i + 1] != "/" is i -= 1 end
+        if i <= 0 is break end
+        dir = dir[0..i]
     end
-
-    let mut branch = branch_out
-    if branch == "HEAD" is
-        ;; detached HEAD — show ":shorthash" like the original
-        let h = git_short_hash()
-        if h != "" is branch = ":" + h end
-    end
-
-    let dirty_out = proc::run_args("git", ["status", "--porcelain", "--untracked-files=no"]).trim()
-    let dirty = dirty_out != ""
-
-    let (ahead, behind) = git_ahead_behind()
-
-    return GitInfo { branch: branch, dirty: dirty, ahead: ahead, behind: behind }
+    return ""
 end
 
-;; Renders the `(symbol branch ✗ ↑2)`-shaped segment text (no leading/
-;; trailing space — the caller places it), or "" if not in a repo.
-;; `git_symbol` and `git_color` come from the active theme.
+fn stop(w: &mut Watch) is
+    if w.fd < 0 is return end
+    sys::kill(w.pid, 9)
+    sys::close(w.fd)
+    sys::wait(w.pid, false)
+    w.fd = -1
+    w.text = ""
+end
+
+fn start(w: &mut Watch, root: string) is
+    let (r, wr) = sys::pipe()
+    let pid: int = sys::fork()
+    if pid == 0 is
+        sys::setpgid(0, 0)
+        sys::reset_signals()
+        sys::close(r)
+        sys::dup2(wr, 1)
+        sys::close(wr)
+        let nul: int = sys::open_read("/dev/null")
+        sys::dup2(nul, 0)
+        let err: int = sys::open_write("/dev/null", false)
+        sys::dup2(err, 2)
+        sys::alarm(5)
+        sys::exec(["git", "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=no"])
+        sys::exit_now(127)
+    end
+    sys::close(wr)
+    if pid < 0 is
+        sys::close(r)
+        return
+    end
+    sys::cloexec(r)
+    w.fd = r
+    w.pid = pid
+    w.root = root
+    w.text = ""
+end
+
+fn parse(text: string) -> GitInfo is
+    let mut g: GitInfo = nothing()
+    let mut oid: string = ""
+    let lines: [string] = text.split("\n")
+    let mut i: int = 0
+    while i < lines.len() is
+        let l: string = lines[i]
+        i += 1
+        if l == "" is continue end
+        if l.starts_with("# branch.oid ") is oid = l[13..l.len()]
+        elsif l.starts_with("# branch.head ") is g.branch = l[14..l.len()]
+        elsif l.starts_with("# branch.ab ") is
+            let p: [string] = l[12..l.len()].split(" ")
+            if p.len() == 2 is
+                g.ahead = p[0][1..p[0].len()].parse_int()
+                g.behind = p[1][1..p[1].len()].parse_int()
+            end
+        elsif !l.starts_with("#") is g.dirty = true
+        end
+    end
+    if g.branch == "(detached)" && oid.len() >= 7 is g.branch = ":" + oid[0..7] end
+    return g
+end
+
+;; czyta to, co już jest; true = proces skończył i `info` jest aktualne
+pub fn pump(w: &mut Watch) -> bool is
+    if w.fd < 0 is return false end
+    while sys::ready(w.fd, 0) is
+        let part: string = sys::read_chunk(w.fd)
+        if part == "" is
+            sys::close(w.fd)
+            w.fd = -1
+            let status: int = sys::wait(w.pid, false)
+            if status == 0 is
+                w.info = parse(w.text)
+                w.known_root = w.root
+            end
+            return true
+        end
+        w.text = w.text + part
+    end
+    return false
+end
+
+;; przed promptem: uruchom git i poczekaj najwyżej `budget` ms
+pub fn refresh(w: &mut Watch, budget: int) is
+    let root: string = repo_root()
+    if w.fd >= 0 && w.root != root is stop(w) end
+    if root == "" is return end
+    pump(w)
+    if w.fd < 0 is start(w, root) end
+    let deadline: int = sys::now_ms() + budget
+    while w.fd >= 0 is
+        let left: int = deadline - sys::now_ms()
+        if left <= 0 is break end
+        if sys::ready(w.fd, left) is pump(w) end
+    end
+end
+
+;; najlepsza dostępna wiedza o bieżącym katalogu
+pub fn current(w: &mut Watch) -> GitInfo is
+    let root: string = repo_root()
+    if root == "" is return nothing() end
+    if w.known_root == root is return w.info end
+    ;; pierwszy raz w tym repo i git jeszcze liczy: sama nazwa gałęzi z HEAD
+    let mut g: GitInfo = nothing()
+    let fd: int = sys::open_read(root + "/.git/HEAD")
+    if fd >= 0 is
+        let head: string = sys::read_all(fd).trim()
+        sys::close(fd)
+        if head.starts_with("ref: refs/heads/") is g.branch = head[16..head.len()] + "…" else is g.branch = "…" end
+    end
+    return g
+end
+
 pub fn git_format(info: GitInfo, git_symbol: string, git_color: string) -> string is
     if info.branch == "" is return "" end
-
-    let mut dirty_marker = ""
-    if info.dirty is dirty_marker = " \x1b[31m\xe2\x9c\x97\x1b[0m" end
-
-    let mut sync = ""
-    if info.ahead > 0 is
-        if info.behind > 0 is
-            sync = " \x1b[33m\xe2\x86\x95" + to_string(info.ahead) + "/" + to_string(info.behind) + "\x1b[0m"
-        else is
-            sync = " \x1b[32m\xe2\x86\x91" + to_string(info.ahead) + "\x1b[0m"
-        end
-    else is
-        if info.behind > 0 is
-            sync = " \x1b[31m\xe2\x86\x93" + to_string(info.behind) + "\x1b[0m"
-        end
-    end
-
-    return git_color + "(" + git_symbol + " " + info.branch + dirty_marker + sync + ")\x1b[0m"
+    let mut s: string = git_color + "(" + git_symbol.trim() + " " + info.branch
+    if info.dirty is s = s + " ✗" end
+    if info.ahead > 0 is s = s + " ↑" + to_string(info.ahead) end
+    if info.behind > 0 is s = s + " ↓" + to_string(info.behind) end
+    return s + ")\x1b[0m"
 end
