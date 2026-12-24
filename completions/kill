@@ -1,0 +1,6 @@
+-TERM	poproś o zakończenie
+-KILL	zabij natychmiast
+-INT	jak Ctrl-C
+-HUP	rozłączenie
+-STOP	zatrzymaj
+-CONT	wznów
