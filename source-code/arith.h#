@@ -1,0 +1,277 @@
+using: 2027
+;; hsh :: arith — `$(( ))`, `(( ))`, `for ((;;))`: przypisania, ?:, logika, bity, ++/--.
+
+mod sys
+mod state
+
+struct A is
+    s: string
+    i: int
+    err: string
+    skip: int      ;; >0: liczymy składnię, bez skutków ubocznych (&&, ||, ?:)
+end
+
+fn ws(a: &mut A) is
+    while a.i < a.s.len() && (a.s[a.i..a.i + 1] == " " || a.s[a.i..a.i + 1] == "\t" || a.s[a.i..a.i + 1] == "\n") is a.i += 1 end
+end
+
+fn peek(a: &mut A, n: int) -> string is
+    ws(a)
+    if a.i + n > a.s.len() is return "" end
+    return a.s[a.i..a.i + n]
+end
+
+fn ident(a: &mut A) -> string is
+    ws(a)
+    let start: int = a.i
+    while a.i < a.s.len() is
+        let c: int = sys::ord(a.s, a.i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (c >= 48 && c <= 57) is a.i += 1 else is break end
+    end
+    let mut name: string = a.s[start..a.i]
+    ;; element tablicy: nazwa[indeks]
+    if a.i > start && a.i < a.s.len() && a.s[a.i..a.i + 1] == "[" is
+        let mut depth: int = 0
+        let open: int = a.i
+        while a.i < a.s.len() is
+            let c: string = a.s[a.i..a.i + 1]
+            a.i += 1
+            if c == "[" is depth += 1 end
+            if c == "]" is
+                depth -= 1
+                if depth == 0 is break end
+            end
+        end
+        name = name + a.s[open..a.i]
+    end
+    return name
+end
+
+;; "a[i+1]" -> ("a", klucz)
+fn element_of(sh: &mut state::Shell, a: &mut A, name: string) -> (string, string) is
+    let at: int = name.index_of("[")
+    let base: string = name[0..at]
+    let inner: string = name[at + 1..name.len() - 1]
+    let n: int = state::find_array(sh, base)
+    if n >= 0 && sh.arrays[n].assoc is return (base, inner) end
+    let (v, err) = eval(sh, inner)
+    if err != "" is a.err = err end
+    return (base, to_string(v))
+end
+
+fn value_of(sh: &mut state::Shell, a: &mut A, name: string) -> int is
+    let mut v: string = ""
+    if name.contains("[") is
+        let (base, key) = element_of(sh, a, name)
+        let (got, _ok) = state::elem(sh, base, key)
+        v = got.trim()
+    else is
+        v = state::get(sh, name).trim()
+    end
+    if v == "" is
+        if sh.nounset && !state::has_var(sh, name) is a.err = name + ": niezdefiniowana zmienna" end
+        return 0
+    end
+    if state::is_number(v) is return v.parse_int() end
+    a.err = v + ": nie jest liczbą"
+    return 0
+end
+
+fn store(sh: &mut state::Shell, a: &mut A, name: string, v: int) is
+    if a.skip != 0 is return end
+    if name.contains("[") is
+        let (base, key) = element_of(sh, a, name)
+        state::set_elem(sh, base, key, to_string(v))
+    else is
+        state::set(sh, name, to_string(v))
+    end
+end
+
+fn apply(a: &mut A, op: string, l: int, r: int) -> int is
+    if op == "+" is return l + r end
+    if op == "-" is return l - r end
+    if op == "*" is return l * r end
+    if op == "/" || op == "%" is
+        if r == 0 is
+            if a.skip == 0 is a.err = "dzielenie przez zero" end
+            return 0
+        end
+        if op == "/" is return l / r end
+        return l % r
+    end
+    if op == "<<" is return l << r end
+    if op == ">>" is return l >> r end
+    if op == "&" is return l & r end
+    if op == "|" is return l | r end
+    if op == "^" is return l ^ r end
+    let mut b: bool = false
+    if op == "==" is b = l == r
+    elsif op == "!=" is b = l != r
+    elsif op == "<" is b = l < r
+    elsif op == ">" is b = l > r
+    elsif op == "<=" is b = l <= r
+    elsif op == ">=" is b = l >= r
+    end
+    if b is return 1 end
+    return 0
+end
+
+fn binop(a: &mut A) -> (string, int) is
+    let two: string = peek(a, 2)
+    if two == "||" is return (two, 1) end
+    if two == "&&" is return (two, 2) end
+    if two == "==" || two == "!=" is return (two, 6) end
+    if two == "<=" || two == ">=" is return (two, 7) end
+    if two == "<<" || two == ">>" is return (two, 8) end
+    let c: string = peek(a, 1)
+    if c == "|" is return (c, 3) end
+    if c == "^" is return (c, 4) end
+    if c == "&" is return (c, 5) end
+    if c == "<" || c == ">" is return (c, 7) end
+    if c == "+" || c == "-" is return (c, 9) end
+    if c == "*" || c == "/" || c == "%" is return (c, 10) end
+    return ("", 0)
+end
+
+fn base_of(w: string) -> string is
+    let at: int = w.index_of("[")
+    if at > 0 && w.ends_with("]") is return w[0..at] end
+    return w
+end
+
+fn unary(sh: &mut state::Shell, a: &mut A) -> int is
+    if a.err != "" is return 0 end
+    let two: string = peek(a, 2)
+    if two == "++" || two == "--" is
+        a.i += 2
+        let n: string = ident(a)
+        let mut v: int = value_of(sh, a, n)
+        if two == "++" is v += 1 else is v -= 1 end
+        store(sh, a, n, v)
+        return v
+    end
+    let c: string = peek(a, 1)
+    if c == "-" is
+        a.i += 1
+        return 0 - unary(sh, a)
+    end
+    if c == "+" is
+        a.i += 1
+        return unary(sh, a)
+    end
+    if c == "!" is
+        a.i += 1
+        if unary(sh, a) == 0 is return 1 end
+        return 0
+    end
+    if c == "~" is
+        a.i += 1
+        return (0 - unary(sh, a)) - 1
+    end
+    if c == "(" is
+        a.i += 1
+        let v: int = comma(sh, a)
+        if peek(a, 1) == ")" is a.i += 1 else is a.err = "brak `)`" end
+        return v
+    end
+    let w: string = ident(a)
+    if w == "" is
+        a.err = "błąd w wyrażeniu"
+        return 0
+    end
+    if state::is_number(w) is return w.parse_int() end
+    if !state::is_name(base_of(w)) is
+        a.err = w + ": zła liczba"
+        return 0
+    end
+    let v: int = value_of(sh, a, w)
+    let post: string = peek(a, 2)
+    if post == "++" is
+        a.i += 2
+        store(sh, a, w, v + 1)
+    elsif post == "--" is
+        a.i += 2
+        store(sh, a, w, v - 1)
+    end
+    return v
+end
+
+fn binary(sh: &mut state::Shell, a: &mut A, min: int) -> int is
+    let mut left: int = unary(sh, a)
+    while a.err == "" is
+        let (op, prec) = binop(a)
+        if prec == 0 || prec < min is break end
+        a.i += op.len()
+        if op == "&&" || op == "||" is
+            let short_it: bool = (op == "&&" && left == 0) || (op == "||" && left != 0)
+            if short_it is a.skip += 1 end
+            let r: int = binary(sh, a, prec + 1)
+            if short_it is
+                a.skip -= 1
+                if op == "&&" is left = 0 else is left = 1 end
+            else is
+                if r != 0 is left = 1 else is left = 0 end
+            end
+        else is
+            let r: int = binary(sh, a, prec + 1)
+            left = apply(a, op, left, r)
+        end
+    end
+    return left
+end
+
+fn assign(sh: &mut state::Shell, a: &mut A) -> int is
+    ws(a)
+    let save: int = a.i
+    let name: string = ident(a)
+    if state::is_name(base_of(name)) is
+        let mut op: string = ""
+        let mut size: int = 0
+        let one: string = peek(a, 1)
+        let two: string = peek(a, 2)
+        if one == "=" && two != "==" is
+            size = 1
+        elsif two == "+=" || two == "-=" || two == "*=" || two == "/=" || two == "%=" || two == "&=" || two == "|=" || two == "^=" is
+            size = 2
+            op = two[0..1]
+        end
+        if size > 0 is
+            a.i += size
+            let mut v: int = assign(sh, a)
+            if op != "" is v = apply(a, op, value_of(sh, a, name), v) end
+            if a.err == "" is store(sh, a, name, v) end
+            return v
+        end
+    end
+    a.i = save
+    let c: int = binary(sh, a, 1)
+    if peek(a, 1) != "?" is return c end
+    a.i += 1
+    if c == 0 is a.skip += 1 end
+    let x: int = assign(sh, a)
+    if c == 0 is a.skip -= 1 end
+    if peek(a, 1) == ":" is a.i += 1 else is a.err = "brak `:`" end
+    if c != 0 is a.skip += 1 end
+    let y: int = assign(sh, a)
+    if c != 0 is a.skip -= 1 end
+    if c != 0 is return x end
+    return y
+end
+
+fn comma(sh: &mut state::Shell, a: &mut A) -> int is
+    let mut v: int = assign(sh, a)
+    while a.err == "" && peek(a, 1) == "," is
+        a.i += 1
+        v = assign(sh, a)
+    end
+    return v
+end
+
+pub fn eval(sh: &mut state::Shell, src: string) -> (int, string) is
+    let mut a: A = A { s: src.trim(), i: 0, err: "", skip: 0 }
+    if a.s == "" is return (0, "") end
+    let v: int = comma(sh, &mut a)
+    ws(&mut a)
+    if a.err == "" && a.i < a.s.len() is a.err = "błąd w wyrażeniu: " + src end
+    return (v, a.err)
+end
