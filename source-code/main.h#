@@ -1,286 +1,293 @@
-use "bit -> hprompt" from "hp"
-use "std -> fs"              from "fs"
-use "std -> io"               from "io"
-use "std -> process"           from "proc"
-mod util
-mod vars
+using: 2027
+;; hsh :: main — `hsh`, `hsh -c 'polecenie'`, `hsh skrypt.sh args...`
+
+get [std::env] from [*]
+get [bit::hprompt as hp] from [*]
+
+mod sys
+mod state
+mod parse
+mod run
+mod builtins
+mod complete
+mod config
+mod history
+mod security
 mod theme
 mod git_info
 mod prompt
-mod config
-mod security
-mod history
-mod path_cache
-mod execute
-mod helper
-mod docs
-mod settings
-fn hshrc_path() -> string is
-    let home = util::getenv_safe("HOME")
-    if home == "" is return ".hshrc" end
-    return home + "/.hshrc"
+
+fn read_file(path: string) -> (string, bool) is
+    let fd: int = sys::open_read(path)
+    if fd < 0 is return ("", false) end
+    let text: string = sys::read_all(fd)
+    sys::close(fd)
+    return (text, true)
 end
 
-fn hprompt_history_path() -> string is
-    let home = util::getenv_safe("HOME")
-    if home == "" is return ".hsh_history" end
-    return home + "/.hsh_history"
+;; wykonuje tekst i kończy proces z kodem ostatniego polecenia
+fn run_and_exit(sh: &mut state::Shell, text: string) is
+    run::run_source(sh, text)
+    run::finish_shell(sh)
+    sys::exit_now(sh.status)
 end
 
-fn rich_history_path() -> string is
-    let home = util::getenv_safe("HOME")
-    if home == "" is return ".hsh_history.rich" end
-    return home + "/.hsh_history.rich"
+fn prompt_text(sh: &mut state::Shell, duration: int, git: git_info::GitInfo) -> string is
+    let mut depth: int = 0
+    let d: string = state::get(sh, "HSH_DEPTH")
+    if state::is_number(d) is depth = d.parse_int() - 1 end
+    return prompt::build_prompt(sys::cwd(), state::get(sh, "HOME"), sh.status, duration,
+                                depth, git, theme::theme_by_name(sh.theme_name))
 end
 
-fn path_cache_file() -> string is
-    let home = util::getenv_safe("HOME")
-    if home == "" is return "/tmp/.hsh_path_cache" end
-    return home + "/.hsh_path_cache"
-end
+fn interactive(sh: &mut state::Shell) is
+    let home: string = state::get(sh, "HOME")
+    let rc: string = home + "/.hshrc"
+    config::ensure_hshrc_exists(rc)
+    sh.interactive = true
+    let cfg: config::HshConfig = config::load_hshrc(sh, rc)
+    sh.theme_name = cfg.default_theme
+    sh.errexit = cfg.errexit
+    sh.xtrace = cfg.xtrace
+    sh.nounset = cfg.nounset
+    sh.confirm_dangerous = cfg.confirm_dangerous
+    sh.denied = cfg.deny_commands
 
-;; Tracks block-keyword nesting depth across a growing set of lines,
-;; to decide whether the REPL needs to keep reading continuation lines
-;; before the input is a complete statement (an `if`/`while`/`until`/
-;; `for`/`function` opened but not yet closed). Deliberately simple —
-;; keyword counting, not a full parse — a stand-in for the original's
-;; `check_completeness` (see helper.h#'s module doc comment for why
-;; that couldn't be ported as live validation).
-fn block_depth_delta(line: string) -> int is
-    let kw = util::first_word(line.trim())
-    let mut delta = 0
-    if kw == "if" is delta = delta + 1 end
-    if kw == "while" is delta = delta + 1 end
-    if kw == "until" is delta = delta + 1 end
-    if kw == "for" is delta = delta + 1 end
-    if kw == "function" is delta = delta + 1 end
-    if kw == "fi" is delta = delta - 1 end
-    if kw == "done" is delta = delta - 1 end
-    let t = line.trim()
-    if t == "}" is delta = delta - 1 end
-    if t.ends_with("{") is
-        if !t.starts_with("if") && !t.starts_with("while") && !t.starts_with("until") && !t.starts_with("for") is
-            delta = delta + 1
-        end
+    let tty: bool = sys::isatty(0) && sys::isatty(2)
+    if tty is
+        sh.jc = true
+        sys::ignore_signal(3)     ;; QUIT
+        sys::ignore_signal(20)    ;; TSTP
+        sys::ignore_signal(21)    ;; TTIN
+        sys::ignore_signal(22)    ;; TTOU
+        sys::ignore_signal(15)    ;; TERM
+        sys::block_signal(2)      ;; INT: odbierany między poleceniami
+        sys::setpgid(0, 0)
+        sys::give_terminal(sys::getpgrp())
+        sh.tty = sys::tty_save()
     end
-    return delta
-end
 
-fn is_git_dir_hint() -> bool is
-    return fs::exists(".git")
-end
-
-fn build_git_info_for_prompt() -> git_info::GitInfo is
-    if !is_git_dir_hint() is return git_info::GitInfo { branch: "", dirty: false, ahead: 0, behind: 0 } end
-    return git_info::git_fetch_info()
-end
-
-fn now_ts() -> int is
-    return __builtin_time_now_unix()
-end
-
-fn now_ms() -> int is
-    return __builtin_time_now_unix() * 1000
-end
-
-;; ── settings command ─────────────────────────────────────────────────────
-
-fn run_settings(mut sh: execute::Shell, mut ed: any) -> (execute::Shell, any) is
-    settings::settings_render_theme_menu()
-    let (ed1, result) = hp::editor_readline_with(ed, "> ")
-    ed = ed1
-    if hp::result_is_line(result) is
-        let choice = settings::settings_parse_theme_choice(result.line)
-        if choice != "" is
-            sh.theme_name = choice
-            write("Motyw ustawiony na: " + choice)
-        end
+    sh.history_path = home + "/.hsh_history"
+    history::migrate(home)
+    sys::hist_trim(sh.history_path, cfg.history_limit)
+    let mut ed: hp::Editor = hp::editor_new()
+    ed.max_history = cfg.history_limit
+    ed.menu_max = cfg.max_completions
+    let past: [string] = history::commands(sh.history_path)
+    let mut h: int = 0
+    while h < past.len() is
+        hp::history_add(&mut ed, past[h])
+        h += 1
     end
-    return (sh, ed)
+    sh.edit_vi = cfg.edit_vi
+    let th: theme::Theme = theme::theme_by_name(sh.theme_name)
+    ed.colors.cmd_ok = th.cmd_ok_color
+    ed.colors.cmd_err = th.cmd_err_color
+    ed.colors.flag = th.flag_color
+    ed.colors.str = th.string_color
+    ed.colors.var = th.var_color
+    ed.colors.op = th.op_color
+    ed.colors.hint = th.hint_color
+
+    let mut cache_key: string = ""
+    let mut duration: int = -1
+    let mut pending: string = ""
+    let mut git: git_info::Watch = git_info::new_watch()
+    while sh.running is
+        sh.abort = false
+        sh.brk = 0
+        sh.cont = 0
+        sh.ret = false
+        builtins::reap(sh, true)
+        sys::flush()
+
+        let key: string = state::get(sh, "PATH") + "#" + to_string(sh.anames.len()) + "#" + to_string(sh.funcs.len())
+        if tty && key != cache_key is
+            ed.commands = complete::commands(sh)
+            cache_key = key
+        end
+
+        let mut ptext: string = "> "
+        if pending == "" && tty is
+            git_info::refresh(&mut git, 120)
+            ptext = prompt_text(sh, duration, git_info::current(&mut git))
+        end
+        ed.vi = sh.edit_vi
+        ed.watch_fd = -1
+        if pending == "" && tty is ed.watch_fd = git.fd end
+        hp::begin(&mut ed, ptext)
+        let mut ev: string = ""
+        while true is
+            ev = hp::next(&mut ed)
+            if ev == "wake" is
+                ;; git skończył po narysowaniu promptu: odśwież w miejscu
+                if git_info::pump(&mut git) is
+                    ed.watch_fd = -1
+                    hp::set_prompt(&mut ed, prompt_text(sh, duration, git_info::current(&mut git)))
+                end
+                continue
+            end
+            if ev != "tab" is break end
+            let c: complete::Result = complete::complete(sh, ed.buf[0..ed.cur], ed.commands)
+            hp::complete_described(&mut ed, c.start, c.items, c.descs)
+        end
+        sys::take_signal(2)
+
+        if ev == "interrupt" is
+            pending = ""
+            sh.status = 130
+            continue
+        end
+        if ev == "eof" is
+            if pending != "" is
+                sys::err_line("hsh: błąd składni: nieoczekiwany koniec wejścia")
+                pending = ""
+                sh.status = 2
+                continue
+            end
+            if tty is sys::out("exit\n") end
+            break
+        end
+
+        let mut text: string = ed.buf
+        if pending != "" is text = pending + "\n" + text end
+        ;; rozwinięcie historii: !! / !prefiks
+        if pending == "" && text.starts_with("!") && text.len() > 1 && text[1..2] != " " is
+            let expanded: string = history_expand(&mut ed, text)
+            if expanded == "" is
+                sys::err_line("hsh: " + text + ": brak w historii")
+                sh.status = 1
+                continue
+            end
+            text = expanded
+            sys::out(text + "\n")
+        end
+        let p: parse::Parsed = parse::parse(text)
+        if p.incomplete is
+            pending = text
+            continue
+        end
+        pending = ""
+        if text.trim() == "" is continue end
+
+        hp::history_add(&mut ed, text)
+        history::append(sh.history_path, text.trim(), __builtin_time_now_unix())
+        security::audit_log(text.trim(), home, __builtin_time_now_unix())
+
+        if p.err != "" is
+            sys::err_line("hsh: " + p.err)
+            sh.status = 2
+            continue
+        end
+        ;; reguły (np. `curl | sh`, `> /dev/sda`) dotyczą całej linii, nie pojedynczego programu
+        sh.approved = false
+        if sh.confirm_dangerous && security::check_dangerous(text).matched is
+            if !security::confirm_dangerous(text) is
+                sys::err_line("przerwano")
+                sh.status = 1
+                continue
+            end
+            sh.approved = true
+        end
+        let t0: int = sys::now_ms()
+        run::run_node(sh, p.root)
+        duration = sys::now_ms() - t0
+        if duration < 1000 is duration = -1 end
+    end
+    let mut i: int = 0
+    while i < sh.jobs.len() is
+        sys::kill(0 - sh.jobs[i].pgid, 1)     ;; SIGHUP + CONT, żeby nie zostawiać zatrzymanych
+        sys::kill(0 - sh.jobs[i].pgid, 18)
+        i += 1
+    end
+    run::finish_shell(sh)
+    sys::exit_now(sh.status)
 end
 
-;; ── main REPL ────────────────────────────────────────────────────────────
+fn history_expand(ed: &mut hp::Editor, text: string) -> string is
+    let mut want: string = text[1..text.len()]
+    let mut tail: string = ""
+    let sp: int = want.index_of(" ")
+    if sp >= 0 is
+        tail = want[sp..want.len()]
+        want = want[0..sp]
+    end
+    let mut i: int = ed.history.len() - 1
+    while i >= 0 is
+        if want == "!" || ed.history[i].starts_with(want) is return ed.history[i] + tail end
+        i -= 1
+    end
+    return ""
+end
 
 fn main() is
-    let mut sh = execute::shell_new(0)
-    sh = fix_shell_pid(sh)
+    let argv: [string] = env::args()
+    let mut sh: state::Shell = state::new_shell()
+    let d: string = sys::getenv("HSH_DEPTH")
+    let mut depth: int = 1
+    if state::is_number(d) is depth = d.parse_int() + 1 end
+    sys::setenv("HSH_DEPTH", to_string(depth))
 
-    let rc = hshrc_path()
-    config::ensure_hshrc_exists(rc)
-    let result = config::load_hshrc(sh.v, sh.aliases, rc)
-    sh.v = result.v
-    sh.aliases = result.aliases
-    sh.theme_name = result.cfg.default_theme
-    sh.v.opt_errexit = result.cfg.errexit
-    sh.v.opt_xtrace = result.cfg.xtrace
-    sh.v.opt_nounset = result.cfg.nounset
-    sh.confirm_dangerous = result.cfg.confirm_dangerous
-    sh.denied_commands = result.cfg.deny_commands
-
-    let home = util::getenv_safe("HOME")
-    let mut rich_hist = history::rich_history_load(rich_history_path(), home)
-
-    let mut pcache = path_cache::path_cache_new(path_cache_file(), util::getenv_safe("PATH"))
-
-    let mut ed = hp::editor_new()
-    let words = helper::build_completion_words(sh.aliases, pcache)
-    ed = hp::editor_set_completer(ed, hp::completer_from_words(words))
-    ed = hp::editor_set_tab_complete(ed, true)
-    let (ed1, _loaded) = hp::editor_load_history(ed, hprompt_history_path())
-    ed = ed1
-    ;; live editor (hprompt >= 0.2): suggestions, highlighting, Tab menu
-    ed = hp::editor_set_live(ed, true)
-    ed = hp::editor_set_suggest(ed, true)
-    ed = hp::editor_set_highlight(ed, true)
-    let mut words_sig = words_signature(sh.aliases, pcache)
-
-    write("hsh (port H#) — wpisz 'help' po listę poleceń, 'exit' aby wyjść.")
-
-    let mut keep_going = true
-    while keep_going is
-        pcache = path_cache::path_cache_refresh_if_stale(pcache, util::getenv_safe("PATH"))
-        let git = build_git_info_for_prompt()
-        let cwd = fs::cwd()
-        let theme = theme::theme_by_name(sh.theme_name)
-        let prompt_text = prompt::build_prompt(cwd, home, sh.v.last_exit, sh.last_duration_ms,
-                                            sh.shell_depth, git, theme)
-
-        ;; keep Tab completion / highlighting in sync with new aliases and PATH
-        let (ed_r, sig_r) = refresh_words(ed, sh.aliases, pcache, words_sig)
-        ed = ed_r
-        words_sig = sig_r
-
-        let (ed2, first_result) = hp::editor_readline_with(ed, prompt_text)
-        ed = ed2
-
-        let mut should_process = true
-        if hp::result_is_eof(first_result) is
-            write("")
-            should_process = false
-            keep_going = false
+    let mut at: int = 1
+    let mut command: string = ""
+    let mut has_command: bool = false
+    while at < argv.len() is
+        let a: string = argv[at]
+        if a == "--version" is
+            writeln("hsh 0.8.0 (H# edition 2027)")
+            return
+        elsif a == "--help" is
+            writeln("użycie: hsh [-e] [-u] [-x] [--restricted] [-c 'polecenie' [nazwa args...]] [skrypt [args...]]")
+            return
+        elsif a == "--restricted" is
+            sh.restricted = true
+            sh.ro.push("PATH")
+        elsif a == "-e" is
+            sh.errexit = true
+        elsif a == "-u" is
+            sh.nounset = true
+        elsif a == "-x" is
+            sh.xtrace = true
+        elsif a == "-c" is
+            if at + 1 >= argv.len() is
+                sys::err_line("hsh: -c: brak polecenia")
+                sys::exit_now(2)
+            end
+            command = argv[at + 1]
+            has_command = true
+            at += 2
+            break
+        else is
+            break
         end
-
-        if should_process is
-            let (accum, ed3) = read_full_statement(ed, first_result.line)
-            ed = ed3
-
-            let cmd_for_history = accum.trim()
-            if cmd_for_history == "settings" is
-                let (sh_a, ed_a) = run_settings(sh, ed)
-                sh = sh_a
-                ed = ed_a
-            end
-            if cmd_for_history != "settings" is
-                if cmd_for_history == "history" is
-                    history::rich_history_print_all(rich_hist)
-                end
-                if cmd_for_history != "history" is
-                    if util::first_word(cmd_for_history) == "help" is
-                        let topic = util::rest_after_first_word(cmd_for_history).trim()
-                        if topic == "" is
-                            execute::builtin_help_public()
-                        end
-                        if topic != "" is
-                            docs::docs_show(topic)
-                        end
-                    end
-                    if util::first_word(cmd_for_history) != "help" is
-                        let start_ms = now_ms()
-                        sh = run_statement_text(sh, sh.aliases, accum)
-                        let elapsed = now_ms() - start_ms
-                        sh.last_duration_ms = elapsed
-                    end
-                end
-            end
-
-            if cmd_for_history != "" is
-                rich_hist = history::rich_history_add(rich_hist, cmd_for_history, now_ts())
-                hp::editor_append_history(ed, hprompt_history_path(), cmd_for_history)
-            end
-            if !sh.running is keep_going = false end
-        end
+        at += 1
     end
 
-    hp::editor_save_history(ed, hprompt_history_path())
-    rich_hist = history::rich_history_save(rich_hist)
-end
-
-;; Cheap fingerprint of "what could be a command": alias count + PATH commands.
-fn words_signature(aliases: any, pc: path_cache::PathCache) -> int is
-    return aliases.keys().len() * 1000003 + pc.commands.len()
-end
-
-fn refresh_words(ed: any, aliases: any, pc: path_cache::PathCache, sig: int) -> (any, int) is
-    let now = words_signature(aliases, pc)
-    if now == sig is return (ed, sig) end
-    let words = helper::build_completion_words(aliases, pc)
-    return (hp::editor_set_completer(ed, hp::completer_from_words(words)), now)
-end
-
-;; The shell's own PID (for `$$`), fetched via `sh -c 'echo $$'` since
-;; H# has no direct `getpid()` binding exposed to user code.
-fn fix_shell_pid(mut sh: execute::Shell) -> execute::Shell is
-    let pid_str = get_shell_pid_str()
-    let mut pid = 0
-    if util::is_all_digits(pid_str) is pid = pid_str.parse_int() end
-    ;; Explicit type annotation here instead of `sh.v.shell_pid = pid`
-    ;; directly: `sh.v` is declared `any` (see vars::ShellVars comment
-    ;; in execute.h#'s `Shell` struct), so a *nested* assignment through
-    ;; it — `sh.v.shell_pid = pid` — can't statically resolve which
-    ;; struct `.shell_pid` belongs to. The read side warns and falls
-    ;; back to scanning every struct for a same-named field; the
-    ;; assign side (verified in the compiler's `assign_lvalue`) does
-    ;; the same scan but WITHOUT any warning, silently defaulting to
-    ;; index 0 if nothing matches. Binding through a locally-annotated
-    ;; `vars::ShellVars` sidesteps that fallback entirely: the field
-    ;; index for both `.shell_pid` (on `v`) and `.v` (on `sh`) is then
-    ;; resolved unambiguously from a statically known struct, with no
-    ;; guessing involved anywhere in the chain.
-    let mut v: vars::ShellVars = sh.v
-    v.shell_pid = pid
-    sh.v = v
-    return sh
-end
-
-fn get_shell_pid_str() -> string is
-    return proc::run("echo $$").trim()
-end
-
-;; Reads additional lines (with a continuation prompt) until the
-;; accumulated text has balanced `if/fi`, `while/done`, `until/done`,
-;; `for/done`, `function { }` nesting — see `block_depth_delta`'s
-;; comment for what this checks and why it's a simple heuristic
-;; instead of a full parse.
-fn read_full_statement(mut ed: any, first_line: string) -> (string, any) is
-    let mut accum = first_line
-    let mut depth = block_depth_delta(first_line)
-    while depth > 0 is
-        let (ed2, r) = hp::editor_readline_with(ed, "> ")
-        ed = ed2
-        if hp::result_is_eof(r) is
-            depth = 0
-        end
-        if hp::result_is_line(r) is
-            accum = accum + "\n" + r.line
-            depth = depth + block_depth_delta(r.line)
-        end
+    let mut rest: [string] = []
+    while at < argv.len() is
+        rest.push(argv[at])
+        at += 1
     end
-    return (accum, ed)
-end
 
-;; Runs a (possibly multi-line) accumulated statement: single line ->
-;; ordinary dispatch; multi-line -> parsed as a script block (so
-;; if/while/for typed interactively work the same as sourced).
-fn run_statement_text(mut sh: execute::Shell, aliases: any, text: string) -> execute::Shell is
-    if !text.contains("\n") is
-        let expanded = expand_for_run(sh, text)
-        return execute::dispatch_line(sh, hashmap_new(), expanded)
+    if has_command is
+        if rest.len() > 0 is
+            sh.arg0 = rest[0]
+            sh.args = rest[1..rest.len()]
+        end
+        run_and_exit(&mut sh, command)
     end
-    let lines = text.split("\n")
-    let (stmts, _stop) = execute::parse_block(lines, 0, [])
-    return execute::exec_stmt_list(sh, hashmap_new(), stmts)
-end
-
-fn expand_for_run(sh: execute::Shell, text: string) -> string is
-    return vars::expand_line(sh.v, vars::expand_alias(sh.aliases, text))
+    if rest.len() > 0 is
+        let (text, ok) = read_file(rest[0])
+        if !ok is
+            sys::err_line("hsh: " + rest[0] + ": nie można odczytać")
+            sys::exit_now(127)
+        end
+        sh.arg0 = rest[0]
+        sh.args = rest[1..rest.len()]
+        run_and_exit(&mut sh, text)
+    end
+    if !sys::isatty(0) is
+        run_and_exit(&mut sh, sys::read_all(0))
+    end
+    interactive(&mut sh)
 end
