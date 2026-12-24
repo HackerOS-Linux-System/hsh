@@ -1,7 +1,7 @@
 [package]
 -> name        => hsh
--> version     => 0.6.0
--> description => hsh — a shell for HackerOS (live suggestions, highlighting and Tab completion via hprompt).
+-> version     => 0.5.0
+-> description => hsh — a shell for HackerOS (job control, live line editor, bash-like scripting).
 -> license     => BSD-3
 -> lang        => h#
 
@@ -9,8 +9,8 @@
 -> src => source-code
 
 [edition]
--> edition   => 2026
--> toolchain => 0.9
+-> edition   => 2027
+-> toolchain => 1.1
 
 [build]
 -> link => static
@@ -19,6 +19,5 @@
 -> profile => release
 -> emit    => bin
 
-! newest hprompt from the bit index (>= 0.2 has the live line editor)
 [dependencies]
 -> hprompt => newest
