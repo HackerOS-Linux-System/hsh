@@ -1,1 +1,72 @@
+name: build
 
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: hsh
+        uses: actions/checkout@v4
+        with:
+          path: hsh-main
+
+      # Bit.hk wskazuje ../hprompt-main. Inna nazwa repo: ustaw zmienną HPROMPT_REPO.
+      - name: hprompt
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.HPROMPT_REPO || format('{0}/hprompt', github.repository_owner) }}
+          path: hprompt-main
+
+      - name: biblioteka standardowa H#
+        uses: actions/checkout@v4
+        with:
+          repository: HackerOS-Linux-System/H-Sharp
+          path: h-sharp
+
+      - name: zależności
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential g++ git python3 curl
+
+      - name: kompilator H#
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/hsharp \
+            https://github.com/HackerOS-Linux-System/H-Sharp/releases/latest/download/hsharp
+          sudo install -m 0755 /tmp/hsharp "/usr/local/bin/h#"
+          sudo mkdir -p "/usr/lib/HackerOS/H#/std"
+          sudo cp -a h-sharp/std/. "/usr/lib/HackerOS/H#/std/"
+          "h#" --version
+          "h#" editions | grep -q 2027 || { echo "::error::potrzebny H# z edition 2027"; exit 1; }
+
+      - name: testy hprompt
+        working-directory: hsh-main
+        run: h# test ../hprompt-main/tests/hprompt_test.h#
+
+      - name: budowanie
+        working-directory: hsh-main
+        run: h# compile source-code/main.h# -o build/hsh --release
+
+      - name: testy różnicowe z bashem
+        working-directory: hsh-main
+        run: tests/run.sh build/hsh
+
+      - name: testy interaktywne (pty)
+        working-directory: hsh-main
+        env:
+          TERM: xterm
+        run: |
+          python3 tests/pty_test.py build/hsh
+          python3 tests/pty_extra.py build/hsh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hsh-linux-x86_64
+          path: hsh-main/build/hsh
