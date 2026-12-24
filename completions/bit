@@ -1,0 +1,28 @@
+add
+build
+cache
+check
+clean
+commands
+doc
+fmt
+init
+install
+lint
+list
+lsp
+new-ws
+pack
+pkg
+publish
+remove
+repair
+run
+search
+test
+update
+ws
+x
+
+[build run]
+--release	z optymalizacją
