@@ -1,0 +1,52 @@
+# git
+add	dodaj do indeksu
+bisect
+blame
+branch	gałęzie
+checkout	przełącz gałąź lub przywróć pliki
+cherry-pick
+clone	sklonuj repozytorium
+commit	zapisz zmiany
+diff	pokaż różnice
+fetch	pobierz z remote
+grep
+init
+log	historia
+merge	scal gałąź
+mv
+pull	pobierz i scal
+push	wyślij do remote
+rebase	przenieś commity
+reflog
+remote
+reset	cofnij HEAD / indeks
+restore
+revert
+rm
+show
+stash	odłóż zmiany
+status	stan repozytorium
+submodule
+switch	przełącz gałąź
+tag
+worktree
+--version	pokaż wersję
+
+[checkout switch merge rebase branch log diff]
+!git for-each-ref --format="%(refname:short)" refs/heads refs/remotes refs/tags 2>/dev/null
+
+[commit]
+-m	treść wiadomości
+-a	dodaj zmienione pliki
+--amend	popraw ostatni commit
+--no-edit	bez edycji wiadomości
+
+[push]
+--force-with-lease	nadpisz tylko, gdy nikt nie pchał
+--tags	wyślij tagi
+-u	ustaw upstream
+!git remote 2>/dev/null
+
+[log]
+--oneline	jedna linia na commit
+--graph	rysuj drzewo
