@@ -1,0 +1,391 @@
+using: 2027
+;; hsh :: parse — parser rekurencyjny (lista, && ||, potoki, if/while/until/for/case/funkcje).
+
+mod sys
+mod lex
+
+pub struct Redir is
+    pub fd: int
+    pub op: string
+    pub target: string
+    pub body: string
+end
+
+pub struct Node is
+    pub kind: string
+    pub name: string
+    pub words: [string]
+    pub redirs: [Redir]
+    pub kids: [Node]
+    pub flag: bool
+end
+
+pub struct Parsed is
+    pub root: Node
+    pub incomplete: bool
+    pub err: string
+end
+
+struct P is
+    toks: [lex::Token]
+    i: int
+    err: string
+    incomplete: bool
+end
+
+pub fn node(kind: string) -> Node is
+    let w: [string] = []
+    let r: [Redir] = []
+    let k: [Node] = []
+    return Node { kind: kind, name: "", words: w, redirs: r, kids: k, flag: false }
+end
+
+fn peek(p: &mut P) -> lex::Token is return p.toks[p.i] end
+
+fn advance(p: &mut P) is
+    if p.i < p.toks.len() - 1 is p.i += 1 end
+end
+
+fn failed(p: &mut P) -> bool is return p.err != "" || p.incomplete end
+
+fn fail(p: &mut P, what: string) is
+    if failed(p) is return end
+    let t: lex::Token = peek(p)
+    if t.kind == "eof" is
+        p.incomplete = true
+    elsif t.kind == "nl" is
+        p.err = "błąd składni: " + what
+    else is
+        p.err = "błąd składni w pobliżu `" + t.text + "`: " + what
+    end
+end
+
+fn is_op(p: &mut P, s: string) -> bool is
+    let t: lex::Token = peek(p)
+    return t.kind == "op" && t.text == s
+end
+
+fn is_word(p: &mut P, s: string) -> bool is
+    let t: lex::Token = peek(p)
+    return t.kind == "word" && t.text == s
+end
+
+fn skip_newlines(p: &mut P) is
+    while peek(p).kind == "nl" is advance(p) end
+end
+
+fn expect_word(p: &mut P, s: string) is
+    if failed(p) is return end
+    skip_newlines(p)
+    if !is_word(p, s) is
+        fail(p, "oczekiwano `" + s + "`")
+        return
+    end
+    advance(p)
+end
+
+fn at_list_end(p: &mut P) -> bool is
+    let t: lex::Token = peek(p)
+    if t.kind == "eof" is return true end
+    if t.kind == "op" is return t.text == ")" || t.text == ";;" end
+    if t.kind != "word" is return false end
+    let w: string = t.text
+    return w == "then" || w == "elif" || w == "else" || w == "fi" || w == "do" || w == "done" || w == "esac" || w == sys::chr(125)
+end
+
+fn parse_list(p: &mut P) -> Node is
+    let mut seq: Node = node("seq")
+    skip_newlines(p)
+    while !failed(p) && !at_list_end(p) is
+        let start: int = peek(p).pos
+        let mut item: Node = parse_andor(p)
+        if failed(p) is return seq end
+        if is_op(p, "&") is
+            let mut bg: Node = node("bg")
+            bg.kids.push(item)
+            bg.name = to_string(start)
+            bg.words.push(to_string(peek(p).pos))
+            item = bg
+            advance(p)
+        elsif is_op(p, ";") || peek(p).kind == "nl" is
+            advance(p)
+        end
+        seq.kids.push(item)
+        skip_newlines(p)
+    end
+    return seq
+end
+
+;; lista, która musi zawierać co najmniej jedną komendę
+fn parse_body(p: &mut P) -> Node is
+    let l: Node = parse_list(p)
+    if l.kids.len() == 0 is fail(p, "pusty blok") end
+    return l
+end
+
+fn parse_andor(p: &mut P) -> Node is
+    let mut left: Node = parse_pipeline(p)
+    while !failed(p) && (is_op(p, "&&") || is_op(p, "||")) is
+        let mut kind: string = "or"
+        if is_op(p, "&&") is kind = "and" end
+        advance(p)
+        skip_newlines(p)
+        let right: Node = parse_pipeline(p)
+        let mut n: Node = node(kind)
+        n.kids.push(left)
+        n.kids.push(right)
+        left = n
+    end
+    return left
+end
+
+fn parse_pipeline(p: &mut P) -> Node is
+    let mut negate: bool = false
+    if is_word(p, "!") is
+        negate = true
+        advance(p)
+    end
+    let first: Node = parse_command(p)
+    let mut pl: Node = node("pipe")
+    pl.kids.push(first)
+    while !failed(p) && is_op(p, "|") is
+        advance(p)
+        skip_newlines(p)
+        pl.kids.push(parse_command(p))
+    end
+    if pl.kids.len() == 1 && !negate is return first end
+    pl.flag = negate
+    return pl
+end
+
+fn is_redir_op(t: lex::Token) -> bool is
+    if t.kind != "op" is return false end
+    let o: string = t.text
+    return o == "<" || o == ">" || o == ">>" || o == ">|" || o == ">&" || o == "<&" || o == "&>" || o == "&>>" || o == "<<" || o == "<<-" || o == "<<<"
+end
+
+fn parse_redir(p: &mut P, n: &mut Node) is
+    let t: lex::Token = peek(p)
+    advance(p)
+    let w: lex::Token = peek(p)
+    if w.kind != "word" is
+        fail(p, "brak celu przekierowania")
+        return
+    end
+    advance(p)
+    n.redirs.push(Redir { fd: t.fd, op: t.text, target: w.text, body: t.body })
+end
+
+fn parse_redirs(p: &mut P, n: &mut Node) is
+    while !failed(p) && is_redir_op(peek(p)) is parse_redir(p, &mut n) end
+end
+
+fn parse_if(p: &mut P) -> Node is
+    let mut n: Node = node("if")
+    advance(p)
+    let mut more: bool = true
+    while more && !failed(p) is
+        n.kids.push(parse_body(p))
+        expect_word(p, "then")
+        n.kids.push(parse_body(p))
+        more = is_word(p, "elif")
+        if more is advance(p) end
+    end
+    if is_word(p, "else") is
+        advance(p)
+        n.kids.push(parse_body(p))
+    end
+    expect_word(p, "fi")
+    return n
+end
+
+fn parse_do(p: &mut P, n: &mut Node) is
+    expect_word(p, "do")
+    n.kids.push(parse_body(p))
+    expect_word(p, "done")
+end
+
+fn parse_for(p: &mut P) -> Node is
+    advance(p)
+    let t: lex::Token = peek(p)
+    if t.kind != "word" is
+        fail(p, "brak zmiennej pętli")
+        return node("seq")
+    end
+    advance(p)
+    if t.text.starts_with("((") is
+        let mut c: Node = node("cfor")
+        let parts: [string] = t.text[2..t.text.len() - 2].split(";")
+        if parts.len() != 3 is
+            p.err = "błąd składni: for ((init; warunek; krok))"
+            return c
+        end
+        c.words = parts
+        if is_op(p, ";") is advance(p) end
+        parse_do(p, &mut c)
+        return c
+    end
+    let mut n: Node = node("for")
+    n.name = t.text
+    skip_newlines(p)
+    if is_word(p, "in") is
+        advance(p)
+        n.flag = true
+        while peek(p).kind == "word" is
+            n.words.push(peek(p).text)
+            advance(p)
+        end
+    end
+    if is_op(p, ";") is advance(p) end
+    parse_do(p, &mut n)
+    return n
+end
+
+fn parse_case(p: &mut P) -> Node is
+    let mut n: Node = node("case")
+    advance(p)
+    if peek(p).kind != "word" is
+        fail(p, "brak słowa po `case`")
+        return n
+    end
+    n.name = peek(p).text
+    advance(p)
+    expect_word(p, "in")
+    skip_newlines(p)
+    while !failed(p) && !is_word(p, "esac") is
+        let mut arm: Node = node("arm")
+        if is_op(p, "(") is advance(p) end
+        let mut more: bool = true
+        while more && !failed(p) is
+            if peek(p).kind != "word" is
+                fail(p, "brak wzorca")
+                return n
+            end
+            arm.words.push(peek(p).text)
+            advance(p)
+            more = is_op(p, "|")
+            if more is advance(p) end
+        end
+        if !is_op(p, ")") is
+            fail(p, "oczekiwano `)`")
+            return n
+        end
+        advance(p)
+        arm.kids.push(parse_list(p))
+        n.kids.push(arm)
+        if is_op(p, ";;") is
+            advance(p)
+            skip_newlines(p)
+        elsif !is_word(p, "esac") is
+            fail(p, "oczekiwano `;;` lub `esac`")
+        end
+    end
+    expect_word(p, "esac")
+    return n
+end
+
+fn parse_func(p: &mut P, name: string) -> Node is
+    let mut f: Node = node("func")
+    f.name = name
+    skip_newlines(p)
+    f.kids.push(parse_command(p))
+    return f
+end
+
+fn parse_command(p: &mut P) -> Node is
+    let t: lex::Token = peek(p)
+    if failed(p) is return node("seq") end
+    let mut n: Node = node("cmd")
+    let mut compound: bool = true
+    if t.kind == "op" && t.text == "(" is
+        advance(p)
+        n = node("subshell")
+        n.kids.push(parse_body(p))
+        if is_op(p, ")") is advance(p) else is fail(p, "oczekiwano `)`") end
+    elsif t.kind == "word" && t.text == sys::chr(123) is
+        advance(p)
+        n = node("group")
+        n.kids.push(parse_body(p))
+        expect_word(p, sys::chr(125))
+    elsif t.kind == "word" && t.text == "if" is
+        n = parse_if(p)
+    elsif t.kind == "word" && (t.text == "while" || t.text == "until") is
+        advance(p)
+        n = node(t.text)
+        n.kids.push(parse_body(p))
+        parse_do(p, &mut n)
+    elsif t.kind == "word" && t.text == "for" is
+        n = parse_for(p)
+    elsif t.kind == "word" && t.text == "case" is
+        n = parse_case(p)
+    elsif t.kind == "word" && t.text == "function" is
+        advance(p)
+        let name: string = peek(p).text
+        if peek(p).kind != "word" is
+            fail(p, "brak nazwy funkcji")
+            return n
+        end
+        advance(p)
+        if is_op(p, "(") is
+            advance(p)
+            if is_op(p, ")") is advance(p) else is fail(p, "oczekiwano `)`") end
+        end
+        return parse_func(p, name)
+    elsif t.kind == "word" && t.text == "[[" is
+        advance(p)
+        n = node("cond")
+        while !failed(p) && !is_word(p, "]]") is
+            let c: lex::Token = peek(p)
+            if c.kind == "eof" is
+                fail(p, "brak `]]`")
+            elsif c.kind != "nl" is
+                n.words.push(c.text)
+                advance(p)
+            else is
+                advance(p)
+            end
+        end
+        if !failed(p) is advance(p) end
+    elsif t.kind == "word" && t.text.starts_with("((") is
+        advance(p)
+        n = node("arith")
+        n.name = t.text[2..t.text.len() - 2]
+    else is
+        compound = false
+    end
+    if compound is
+        parse_redirs(p, &mut n)
+        return n
+    end
+    while !failed(p) is
+        let c: lex::Token = peek(p)
+        if c.kind == "word" is
+            n.words.push(c.text)
+            advance(p)
+        elsif is_redir_op(c) is
+            parse_redir(p, &mut n)
+        elsif c.kind == "op" && c.text == "(" && n.words.len() == 1 && n.redirs.len() == 0 is
+            advance(p)
+            if is_op(p, ")") is
+                advance(p)
+                return parse_func(p, n.words[0])
+            end
+            fail(p, "oczekiwano `)`")
+        else is
+            break
+        end
+    end
+    if n.words.len() == 0 && n.redirs.len() == 0 is fail(p, "oczekiwano polecenia") end
+    return n
+end
+
+pub fn parse(src: string) -> Parsed is
+    let l: lex::Lexed = lex::lex(src)
+    if l.err != "" || l.incomplete is
+        return Parsed { root: node("seq"), incomplete: l.incomplete, err: l.err }
+    end
+    let mut p: P = P { toks: l.toks, i: 0, err: "", incomplete: false }
+    let root: Node = parse_list(&mut p)
+    if !failed(&mut p) && peek(&mut p).kind != "eof" is fail(&mut p, "nieoczekiwany token") end
+    return Parsed { root: root, incomplete: p.incomplete, err: p.err }
+end
