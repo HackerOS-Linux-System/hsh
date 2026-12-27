@@ -1,6 +1,6 @@
 [package]
 -> name        => hsh
--> version     => 0.5.0
+-> version     => 0.6.0
 -> description => hsh — a shell for HackerOS (job control, live line editor, bash-like scripting).
 -> license     => BSD-3
 -> lang        => h#
@@ -21,3 +21,5 @@
 
 [dependencies]
 -> hprompt => newest
+-> nidus => newest
+-> tui => newest
