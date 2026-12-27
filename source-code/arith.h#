@@ -12,13 +12,64 @@ struct A is
 end
 
 fn ws(a: &mut A) is
-    while a.i < a.s.len() && (a.s[a.i..a.i + 1] == " " || a.s[a.i..a.i + 1] == "\t" || a.s[a.i..a.i + 1] == "\n") is a.i += 1 end
+    while a.i < a.s.len() is
+        let c: int = sys::ord(a.s, a.i)
+        if c != 32 && c != 9 && c != 10 is break end
+        a.i += 1
+    end
+end
+
+fn op1(c: int) -> string is
+    if c == 43 is return "+" end
+    if c == 45 is return "-" end
+    if c == 42 is return "*" end
+    if c == 47 is return "/" end
+    if c == 37 is return "%" end
+    if c == 60 is return "<" end
+    if c == 62 is return ">" end
+    if c == 61 is return "=" end
+    if c == 33 is return "!" end
+    if c == 126 is return "~" end
+    if c == 38 is return "&" end
+    if c == 124 is return "|" end
+    if c == 94 is return "^" end
+    if c == 40 is return "(" end
+    if c == 41 is return ")" end
+    if c == 63 is return "?" end
+    if c == 58 is return ":" end
+    if c == 44 is return "," end
+    return ""
+end
+
+fn op2(c: int, d: int) -> string is
+    if c == 43 && d == 43 is return "++" end
+    if c == 45 && d == 45 is return "--" end
+    if c == 124 && d == 124 is return "||" end
+    if c == 38 && d == 38 is return "&&" end
+    if c == 61 && d == 61 is return "==" end
+    if c == 33 && d == 61 is return "!=" end
+    if c == 60 && d == 61 is return "<=" end
+    if c == 62 && d == 61 is return ">=" end
+    if c == 60 && d == 60 is return "<<" end
+    if c == 62 && d == 62 is return ">>" end
+    if c == 43 && d == 61 is return "+=" end
+    if c == 45 && d == 61 is return "-=" end
+    if c == 42 && d == 61 is return "*=" end
+    if c == 47 && d == 61 is return "/=" end
+    if c == 37 && d == 61 is return "%=" end
+    if c == 38 && d == 61 is return "&=" end
+    if c == 124 && d == 61 is return "|=" end
+    if c == 94 && d == 61 is return "^=" end
+    return ""
 end
 
 fn peek(a: &mut A, n: int) -> string is
     ws(a)
     if a.i + n > a.s.len() is return "" end
-    return a.s[a.i..a.i + n]
+    ;; operatory jako stałe literały: wycinek `a.s[i..j]` zostawałby w pamięci
+    let c: int = sys::ord(a.s, a.i)
+    if n == 1 is return op1(c) end
+    return op2(c, sys::ord(a.s, a.i + 1))
 end
 
 fn ident(a: &mut A) -> string is
@@ -30,7 +81,7 @@ fn ident(a: &mut A) -> string is
     end
     let mut name: string = a.s[start..a.i]
     ;; element tablicy: nazwa[indeks]
-    if a.i > start && a.i < a.s.len() && a.s[a.i..a.i + 1] == "[" is
+    if a.i > start && a.i < a.s.len() && sys::ord(a.s, a.i) == 91 is
         let mut depth: int = 0
         let open: int = a.i
         while a.i < a.s.len() is
@@ -233,7 +284,7 @@ fn assign(sh: &mut state::Shell, a: &mut A) -> int is
             size = 1
         elsif two == "+=" || two == "-=" || two == "*=" || two == "/=" || two == "%=" || two == "&=" || two == "|=" || two == "^=" is
             size = 2
-            op = two[0..1]
+            op = op1(sys::ord(two, 0))
         end
         if size > 0 is
             a.i += size
@@ -268,7 +319,9 @@ fn comma(sh: &mut state::Shell, a: &mut A) -> int is
 end
 
 pub fn eval(sh: &mut state::Shell, src: string) -> (int, string) is
-    let mut a: A = A { s: src.trim(), i: 0, err: "", skip: 0 }
+    let mut text: string = src
+    if sys::has_any(src, " \t\n") is text = src.trim() end
+    let mut a: A = A { s: text, i: 0, err: "", skip: 0 }
     if a.s == "" is return (0, "") end
     let v: int = comma(sh, &mut a)
     ws(&mut a)
