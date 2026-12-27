@@ -1,0 +1,189 @@
+using: 2027
+;; hsh :: check — analiza skryptu przed uruchomieniem.
+;; 1. parsuje cały plik, 2. parsuje też wnętrza `$(...)` i backticków (także zagnieżdżone),
+;; 3. przy `--check` zgłasza ostrzeżenia. Błąd składni = nic się nie wykonuje.
+
+get [std::recover] from [*]
+
+mod sys
+mod lex
+mod parse
+mod diag
+
+pub struct Analysis is
+    pub p: parse::Parsed
+    pub ok: bool
+end
+
+struct Hold is
+    pub p: parse::Parsed
+end
+
+struct Ctx is
+    pub name: string
+    pub src: string
+    pub lint: bool
+    pub errors: int
+end
+
+fn empty_parsed(err: string) -> parse::Parsed is
+    return parse::Parsed { root: parse::node("seq"), incomplete: false, err: err,
+                           pos: 0, len: 1, open_word: "", open_pos: -1 }
+end
+
+;; błąd wewnętrzny parsera nie może zabić shella
+fn safe_parse(src: string) -> parse::Parsed is
+    let mut hold: Hold = Hold { p: empty_parsed("") }
+    let e = recover::run(|| is
+        hold.p = parse::parse(src)
+    end)
+    if to_string(e) != "" is return empty_parsed("nie można sparsować polecenia: " + to_string(e)) end
+    return hold.p
+end
+
+fn closer(word: string) -> string is
+    if word == "if" is return "fi" end
+    if word == "while" || word == "until" || word == "for" || word == "select" is return "done" end
+    if word == "case" is return "esac" end
+    if word == "(" is return ")" end
+    if word == "[[" is return "]]" end
+    if word == sys::chr(123) is return sys::chr(125) end
+    return ""
+end
+
+fn help_for(src: string, p: parse::Parsed) -> string is
+    if src.contains("\r\n") is return "plik ma końce linii CRLF (Windows) — usuń znaki powrotu karetki, np. `sed -i 's/\\r$//' plik`" end
+    if p.err.contains("`then`") is return "przed `then` musi stać `;` albo nowa linia" end
+    if p.err.contains("`do`") is return "przed `do` musi stać `;` albo nowa linia" end
+    if p.err.contains("niedomknięty") is return "dopisz brakujący znak zamykający" end
+    if p.err.contains("heredoc") is return "linia kończąca heredoc musi zawierać sam ogranicznik" end
+    if p.open_word != "" is return "brakuje `" + closer(p.open_word) + "` zamykającego `" + p.open_word + "`" end
+    return ""
+end
+
+;; raport błędu parsowania; `src` to dokładnie ten tekst, który był parsowany
+pub fn report(name: string, src: string, p: parse::Parsed) is
+    let mut msg: string = p.err
+    if msg == "" is msg = "błąd składni: nieoczekiwany koniec wejścia" end
+    let mut open_len: int = p.open_word.len()
+    if open_len < 1 is open_len = 1 end
+    diag::syntax(name, src, msg, p.pos, p.len, p.open_pos, open_len,
+                 "ten blok `" + p.open_word + "` nie został zamknięty", help_for(src, p))
+end
+
+;; `inner` to wnętrze podstawienia, `outer` — całość tak, jak stoi w pliku
+fn nested(c: &mut Ctx, inner: string, outer: string, from: int, depth: int) is
+    ;; tych konstrukcji `skip_group` nie wycina pewnie, więc nie blokujemy na ich podstawie
+    if inner.contains("case") || inner.contains("<<") || inner.contains(" #") || inner.contains("\n#") || inner.contains("\t#") is return end
+    let bare: string = inner.trim()
+    if bare == "" || bare.starts_with("<") is return end
+    let mut at: int = from
+    let found: int = c.src[from..c.src.len()].index_of(outer)
+    if found >= 0 is at = from + found end
+    let p: parse::Parsed = safe_parse(inner)
+    if p.err != "" || p.incomplete is
+        let mut msg: string = p.err
+        if msg == "" is msg = "błąd składni: nieoczekiwany koniec" end
+        c.errors += 1
+        diag::syntax(c.name, c.src, "w podstawieniu polecenia: " + msg, at, outer.len(), -1, 1, "",
+                     help_for(inner, p))
+        return
+    end
+    walk(c, p.root, at, 0, depth + 1)
+end
+
+;; szuka `$(...)` i backticków; `heredoc` = cudzysłowy są zwykłymi znakami
+fn scan(c: &mut Ctx, text: string, from: int, heredoc: bool, depth: int) is
+    if depth > 8 || (!text.contains("$(") && !text.contains("`")) is return end
+    let n: int = text.len()
+    let mut quoted: bool = heredoc
+    let mut i: int = 0
+    while i < n is
+        let ch: string = text[i..i + 1]
+        if ch == "\\" is
+            i += 2
+        elsif ch == "'" && !quoted is
+            let k: int = lex::skip_quoted(text, i)
+            if k < 0 is return end
+            i = k
+        elsif ch == "\"" && !heredoc is
+            quoted = !quoted
+            i += 1
+        elsif ch == "`" is
+            let e: int = lex::skip_quoted(text, i)
+            if e < 0 is return end
+            let inner: string = text[i + 1..e - 1].replace("\\`", "`").replace("\\$", "$").replace("\\\\", "\\")
+            nested(c, inner, text[i..e], from, depth)
+            i = e
+        elsif ch == "$" && i + 1 < n && text[i + 1..i + 2] == "(" is
+            let e: int = lex::skip_group(text, i + 1)
+            if e < 0 is return end
+            let mut arith: bool = false
+            if i + 2 < n && text[i + 2..i + 3] == "(" is arith = lex::skip_group(text, i + 2) == e - 1 end
+            if arith is
+                scan(c, text[i + 3..e - 2], from, heredoc, depth + 1)
+            else is
+                nested(c, text[i + 2..e - 1], text[i..e], from, depth)
+            end
+            i = e
+        else is
+            i += 1
+        end
+    end
+end
+
+;; `fixed` >= 0: węzeł pochodzi z podstawienia, pozycje liczymy od tego miejsca
+fn walk(c: &mut Ctx, n: parse::Node, fixed: int, loops: int, depth: int) is
+    let mut at: int = n.pos
+    if fixed >= 0 is at = fixed end
+
+    let mut i: int = 0
+    while i < n.words.len() is
+        scan(c, n.words[i], at, false, depth)
+        i += 1
+    end
+    if n.kind == "case" || n.kind == "arith" is scan(c, n.name, at, false, depth) end
+    i = 0
+    while i < n.redirs.len() is
+        let r: parse::Redir = n.redirs[i]
+        if r.op == "<<" || r.op == "<<-" is
+            let literal: bool = r.target.contains("'") || r.target.contains("\"") || r.target.contains("\\")
+            if !literal is scan(c, r.body, at, true, depth) end
+        else is
+            scan(c, r.target, at, false, depth)
+        end
+        i += 1
+    end
+
+    if c.lint && fixed < 0 && loops == 0 && n.kind == "cmd" && n.words.len() > 0 is
+        let head: string = n.words[0]
+        if head == "break" || head == "continue" is
+            diag::warning(c.name, c.src, at, head.len(), "`" + head + "` poza pętlą nic nie robi",
+                          "usuń je albo przenieś do `for`/`while`/`until`")
+        end
+    end
+
+    let mut inside: int = loops
+    if n.kind == "while" || n.kind == "until" || n.kind == "for" || n.kind == "cfor" || n.kind == "select" is inside += 1 end
+    if n.kind == "func" is inside = 0 end
+    i = 0
+    while i < n.kids.len() is
+        walk(c, n.kids[i], fixed, inside, depth)
+        i += 1
+    end
+end
+
+pub fn analyze(name: string, src: string, lint: bool) -> Analysis is
+    let p: parse::Parsed = safe_parse(src)
+    if p.err != "" || p.incomplete is
+        report(name, src, p)
+        return Analysis { p: p, ok: false }
+    end
+    let mut c: Ctx = Ctx { name: name, src: src, lint: lint, errors: 0 }
+    ;; awaria samej analizy nie blokuje poprawnie sparsowanego skryptu
+    let e = recover::run(|| is
+        walk(&mut c, p.root, -1, 0, 0)
+    end)
+    if to_string(e) != "" is sys::err_line("hsh: analiza przerwana: " + to_string(e)) end
+    return Analysis { p: p, ok: c.errors == 0 }
+end
