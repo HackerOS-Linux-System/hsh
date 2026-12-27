@@ -80,14 +80,14 @@ pub fn confirm_dangerous(input: string) -> bool is
     if !hit.matched is return true end
 
     if hit.severity == "critical" is
-        writeln("\x1b[1;31m\xe2\x9a\xa0  KRYTYCZNE: " + hit.message + "\x1b[0m")
+        writeln("\x1b[1;31m⚠  KRYTYCZNE: " + hit.message + "\x1b[0m")
         writeln("\x1b[1;33mAby kontynuować, przepisz dokładnie poniższą komendę:\x1b[0m")
         writeln("\x1b[38;5;244m  " + input.trim() + "\x1b[0m")
         let answer = io::read_line("> ")
         return answer.trim() == input.trim()
     end
 
-    writeln("\x1b[1;31m\xe2\x9a\xa0  UWAGA: " + hit.message + "\x1b[0m")
+    writeln("\x1b[1;31m⚠  UWAGA: " + hit.message + "\x1b[0m")
     let answer = io::read_line("\x1b[1;33mCzy na pewno chcesz kontynuować? Wpisz 'yes' aby potwierdzić: \x1b[0m")
     return answer.trim() == "yes"
 end
@@ -247,7 +247,7 @@ pub fn audit_log(command: string, home: string, now_ts: int) is
     let path = audit_log_path(home)
     let prev = last_hash(path)
     let redacted = redact_secrets(command)
-    let flat = redacted.replace_all("\n", " \xe2\x8f\x8e ")
+    let flat = redacted.replace_all("\n", " ⏎ ")
     let hash_val = compute_entry_hash(prev, now_ts, flat)
     let entry = to_string(now_ts) + "\t" + prev + "\t" + hash_val + "\t" + flat + "\n"
     fs::append(path, entry)
