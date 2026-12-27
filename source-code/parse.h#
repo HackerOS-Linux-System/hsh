@@ -18,12 +18,19 @@ pub struct Node is
     pub redirs: [Redir]
     pub kids: [Node]
     pub flag: bool
+    pub line: int
+    pub pos: int        ;; pozycja w źródle (dla diagnostyki)
+    pub src: int        ;; dla funkcji: z którego skryptu pochodzi
 end
 
 pub struct Parsed is
     pub root: Node
     pub incomplete: bool
     pub err: string
+    pub pos: int           ;; miejsce błędu
+    pub len: int
+    pub open_word: string  ;; niezamknięty blok ("" = brak)
+    pub open_pos: int      ;; -1 = brak
 end
 
 struct P is
@@ -31,13 +38,28 @@ struct P is
     i: int
     err: string
     incomplete: bool
+    src: string
+    at_pos: int       ;; do tego miejsca linie są już policzone
+    at_line: int
+    err_pos: int
+    err_len: int
+    open_words: [string]
+    open_at: [int]
+end
+
+fn line_of(p: &mut P, pos: int) -> int is
+    if pos > p.at_pos is
+        p.at_line += sys::count_lines(p.src, p.at_pos, pos)
+        p.at_pos = pos
+    end
+    return p.at_line
 end
 
 pub fn node(kind: string) -> Node is
     let w: [string] = []
     let r: [Redir] = []
     let k: [Node] = []
-    return Node { kind: kind, name: "", words: w, redirs: r, kids: k, flag: false }
+    return Node { kind: kind, name: "", words: w, redirs: r, kids: k, flag: false, line: 0, pos: 0, src: 0 }
 end
 
 fn peek(p: &mut P) -> lex::Token is return p.toks[p.i] end
@@ -51,6 +73,9 @@ fn failed(p: &mut P) -> bool is return p.err != "" || p.incomplete end
 fn fail(p: &mut P, what: string) is
     if failed(p) is return end
     let t: lex::Token = peek(p)
+    p.err_pos = t.pos
+    p.err_len = t.text.len()
+    if p.err_len < 1 is p.err_len = 1 end
     if t.kind == "eof" is
         p.incomplete = true
     elsif t.kind == "nl" is
@@ -87,7 +112,7 @@ end
 fn at_list_end(p: &mut P) -> bool is
     let t: lex::Token = peek(p)
     if t.kind == "eof" is return true end
-    if t.kind == "op" is return t.text == ")" || t.text == ";;" end
+    if t.kind == "op" is return t.text == ")" || t.text == ";;" || t.text == ";&" || t.text == ";;&" end
     if t.kind != "word" is return false end
     let w: string = t.text
     return w == "then" || w == "elif" || w == "else" || w == "fi" || w == "do" || w == "done" || w == "esac" || w == sys::chr(125)
@@ -218,6 +243,8 @@ fn parse_for(p: &mut P) -> Node is
         let parts: [string] = t.text[2..t.text.len() - 2].split(";")
         if parts.len() != 3 is
             p.err = "błąd składni: for ((init; warunek; krok))"
+            p.err_pos = t.pos
+            p.err_len = t.text.len()
             return c
         end
         c.words = parts
@@ -273,7 +300,8 @@ fn parse_case(p: &mut P) -> Node is
         advance(p)
         arm.kids.push(parse_list(p))
         n.kids.push(arm)
-        if is_op(p, ";;") is
+        if is_op(p, ";;") || is_op(p, ";&") || is_op(p, ";;&") is
+            n.kids[n.kids.len() - 1].name = peek(p).text
             advance(p)
             skip_newlines(p)
         elsif !is_word(p, "esac") is
@@ -292,9 +320,66 @@ fn parse_func(p: &mut P, name: string) -> Node is
     return f
 end
 
+fn parse_select(p: &mut P) -> Node is
+    let mut n: Node = parse_for(p)
+    if n.kind == "for" is n.kind = "select" else is fail(p, "select: oczekiwano nazwy zmiennej") end
+    return n
+end
+
+;; `coproc polecenie` albo `coproc NAZWA { ...; }`
+fn parse_coproc(p: &mut P) -> Node is
+    let mut n: Node = node("coproc")
+    n.name = "COPROC"
+    advance(p)
+    if peek(p).kind == "word" && p.i + 1 < p.toks.len() is
+        let next: lex::Token = p.toks[p.i + 1]
+        if (next.kind == "word" && next.text == sys::chr(123)) || (next.kind == "op" && next.text == "(") is
+            if peek(p).text != sys::chr(123) is
+                n.name = peek(p).text
+                advance(p)
+            end
+        end
+    end
+    n.kids.push(parse_command(p))
+    return n
+end
+
+fn opens_block(t: lex::Token) -> bool is
+    if t.kind == "op" is return t.text == "(" end
+    let w: string = t.text
+    return w == sys::chr(123) || w == "if" || w == "while" || w == "until" || w == "for" || w == "case" || w == "select" || w == "[["
+end
+
+;; po błędzie blok zostaje na stosie — z niego bierze się druga etykieta raportu
 fn parse_command(p: &mut P) -> Node is
     let t: lex::Token = peek(p)
+    let block: bool = !failed(p) && opens_block(t)
+    if block is
+        p.open_words.push(t.text)
+        p.open_at.push(t.pos)
+    end
+    let mut n: Node = parse_simple(p)
+    n.pos = t.pos
+    if block && !failed(p) is
+        let depth: int = p.open_words.len() - 1
+        let mut words: [string] = []
+        let mut at: [int] = []
+        let mut i: int = 0
+        while i < depth is
+            words.push(p.open_words[i])
+            at.push(p.open_at[i])
+            i += 1
+        end
+        p.open_words = words
+        p.open_at = at
+    end
+    return n
+end
+
+fn parse_simple(p: &mut P) -> Node is
+    let t: lex::Token = peek(p)
     if failed(p) is return node("seq") end
+    let line: int = line_of(p, t.pos)
     let mut n: Node = node("cmd")
     let mut compound: bool = true
     if t.kind == "op" && t.text == "(" is
@@ -318,6 +403,12 @@ fn parse_command(p: &mut P) -> Node is
         n = parse_for(p)
     elsif t.kind == "word" && t.text == "case" is
         n = parse_case(p)
+    elsif t.kind == "word" && t.text == "select" is
+        n = parse_select(p)
+    elsif t.kind == "word" && t.text == "coproc" is
+        n = parse_coproc(p)
+        n.line = line
+        return n
     elsif t.kind == "word" && t.text == "function" is
         advance(p)
         let name: string = peek(p).text
@@ -353,6 +444,7 @@ fn parse_command(p: &mut P) -> Node is
     else is
         compound = false
     end
+    n.line = line
     if compound is
         parse_redirs(p, &mut n)
         return n
@@ -382,10 +474,26 @@ end
 pub fn parse(src: string) -> Parsed is
     let l: lex::Lexed = lex::lex(src)
     if l.err != "" || l.incomplete is
-        return Parsed { root: node("seq"), incomplete: l.incomplete, err: l.err }
+        let mut msg: string = l.err
+        if msg == "" && l.what.starts_with("<<") is
+            msg = "błąd składni: niedomknięty heredoc `" + l.what + "`"
+        elsif msg == "" && l.what != "" is
+            msg = "błąd składni: niedomknięty znak `" + l.what + "`"
+        end
+        ;; `incomplete` zostaje: tryb interaktywny poprosi o dalszy ciąg
+        return Parsed { root: node("seq"), incomplete: l.incomplete, err: msg, pos: l.pos, len: 1, open_word: "", open_pos: -1 }
     end
-    let mut p: P = P { toks: l.toks, i: 0, err: "", incomplete: false }
+    let w: [string] = []
+    let a: [int] = []
+    let mut p: P = P { toks: l.toks, i: 0, err: "", incomplete: false, src: src, at_pos: 0, at_line: 1,
+                       err_pos: 0, err_len: 1, open_words: w, open_at: a }
     let root: Node = parse_list(&mut p)
     if !failed(&mut p) && peek(&mut p).kind != "eof" is fail(&mut p, "nieoczekiwany token") end
-    return Parsed { root: root, incomplete: p.incomplete, err: p.err }
+    let mut open_word: string = ""
+    let mut open_pos: int = -1
+    if failed(&mut p) && p.open_words.len() > 0 is
+        open_word = p.open_words[p.open_words.len() - 1]
+        open_pos = p.open_at[p.open_at.len() - 1]
+    end
+    return Parsed { root: root, incomplete: p.incomplete, err: p.err, pos: p.err_pos, len: p.err_len, open_word: open_word, open_pos: open_pos }
 end
