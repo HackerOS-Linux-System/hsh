@@ -15,6 +15,8 @@ pub struct Lexed is
     pub toks: [Token]
     pub incomplete: bool
     pub err: string
+    pub pos: int        ;; miejsce błędu / niedomkniętej konstrukcji
+    pub what: string    ;; co nie zostało domknięte
 end
 
 fn tok(kind: string, text: string, pos: int) -> Token is
@@ -30,10 +32,12 @@ pub fn skip_quoted(s: string, i: int) -> int is
     let n: int = s.len()
     let q: string = s[i..i + 1]
     let mut j: int = i + 1
+    ;; `$'...'`: tu `\` działa także w apostrofach (`$$'` i `\$'` to nie to)
+    let ansi: bool = q == "'" && i >= 1 && s[i - 1..i] == "$" && (i < 2 || (s[i - 2..i - 1] != "\\" && s[i - 2..i - 1] != "$"))
     while j < n is
         let c: string = s[j..j + 1]
         if c == q is return j + 1 end
-        if c == "\\" && q != "'" is
+        if c == "\\" && (q != "'" || ansi) is
             j += 2
         elsif q == "\"" && c == "$" && j + 1 < n is
             let d: string = s[j + 1..j + 2]
@@ -77,6 +81,29 @@ pub fn skip_group(s: string, i: int) -> int is
         end
     end
     return -1
+end
+
+;; `<(` albo `>(` na pozycji `i`
+pub fn procsub_at(s: string, i: int) -> bool is
+    if i + 1 >= s.len() || s[i + 1..i + 2] != "(" is return false end
+    let c: string = s[i..i + 1]
+    return c == "<" || c == ">"
+end
+
+;; `?(`, `*(`, `+(`, `@(`, `!(`
+fn extglob_at(s: string, i: int) -> bool is
+    if i + 1 >= s.len() || s[i + 1..i + 2] != "(" is return false end
+    let c: string = s[i..i + 1]
+    return c == "?" || c == "*" || c == "+" || c == "@" || c == "!"
+end
+
+;; `!(cmd)` na początku polecenia to negacja podpowłoki; `!(wzorzec))` to gałąź `case`
+fn negated_group(s: string, i: int) -> bool is
+    if s[i..i + 1] != "!" || !extglob_at(s, i) is return false end
+    let k: int = skip_group(s, i + 1)
+    if k < 0 || k >= s.len() is return true end
+    let after: string = s[k..k + 1]
+    return after != ")" && after != "|"
 end
 
 fn is_assign_prefix(w: string) -> bool is
@@ -130,6 +157,12 @@ pub fn word_end(s: string, i: int) -> int is
             j = k
             continue
         end
+        if procsub_at(s, j) || extglob_at(s, j) is
+            let k: int = skip_group(s, j + 1)
+            if k < 0 is return -1 end
+            j = k
+            continue
+        end
         if is_meta(c) is return j end
         if c == "\\" is
             if j + 1 >= n is return -1 end
@@ -149,15 +182,40 @@ pub fn word_end(s: string, i: int) -> int is
     return j
 end
 
+fn lex_fail(toks: [Token], incomplete: bool, err: string, pos: int, what: string) -> Lexed is
+    return Lexed { toks: toks, incomplete: incomplete, err: err, pos: pos, what: what }
+end
+
+;; wskazuje dokładnie ten cudzysłów / nawias od `i`, który nie ma pary
+fn unclosed(s: string, i: int) -> Lexed is
+    let n: int = s.len()
+    let none: [Token] = []
+    let mut j: int = i
+    while j < n is
+        let c: string = s[j..j + 1]
+        let mut k: int = j + 1
+        if c == "\\" is
+            k = j + 2
+        elsif c == "'" || c == "\"" || c == "`" is
+            k = skip_quoted(s, j)
+        elsif c == "(" || c == sys::chr(123) is
+            k = skip_group(s, j)
+        end
+        if k < 0 is return lex_fail(none, true, "", j, c) end
+        j = k
+    end
+    return lex_fail(none, true, "", n, "")
+end
+
 fn operator_at(s: string, i: int) -> string is
     let n: int = s.len()
     if i + 3 <= n is
         let t: string = s[i..i + 3]
-        if t == "<<-" || t == "<<<" || t == "&>>" is return t end
+        if t == "<<-" || t == "<<<" || t == "&>>" || t == ";;&" is return t end
     end
     if i + 2 <= n is
         let t: string = s[i..i + 2]
-        if t == "&&" || t == "||" || t == ";;" || t == "<<" || t == ">>" || t == ">&" || t == "<&" || t == "&>" || t == ">|" is return t end
+        if t == "&&" || t == "||" || t == ";;" || t == "<<" || t == ">>" || t == ">&" || t == "<&" || t == "&>" || t == ">|" || t == ";&" is return t end
     end
     return s[i..i + 1]
 end
@@ -199,7 +257,7 @@ pub fn lex(s: string) -> Lexed is
             i += 2
         elsif toks.len() > 0 && toks[toks.len() - 1].kind == "word" && toks[toks.len() - 1].text == "=~" is
             let e: int = regex_end(s, i)
-            if e < 0 || e == i is return Lexed { toks: toks, incomplete: true, err: "" } end
+            if e < 0 || e == i is return unclosed(s, i) end
             toks.push(tok("word", s[i..e], i))
             i = e
         elsif c == "#" is
@@ -210,7 +268,7 @@ pub fn lex(s: string) -> Lexed is
             let mut h: int = 0
             while h < pending.len() is
                 let at: int = pending[h]
-                if at + 1 >= toks.len() is return Lexed { toks: toks, incomplete: false, err: "brak ogranicznika heredoc" } end
+                if at + 1 >= toks.len() is return lex_fail(toks, false, "brak ogranicznika heredoc", toks[at].pos, "") end
                 let delim: string = unquote_delim(toks[at + 1].text)
                 let strip: bool = toks[at].text == "<<-"
                 let mut body: string = ""
@@ -229,7 +287,7 @@ pub fn lex(s: string) -> Lexed is
                         body = body + line + "\n"
                     end
                 end
-                if !done is return Lexed { toks: toks, incomplete: true, err: "" } end
+                if !done is return lex_fail(toks, true, "", toks[at].pos, "<<" + delim) end
                 let mut t: Token = toks[at]
                 t.body = body
                 toks[at] = t
@@ -239,17 +297,20 @@ pub fn lex(s: string) -> Lexed is
             pending = empty
         elsif c == "(" && i + 1 < n && s[i + 1..i + 2] == "(" && at_command_start(toks) is
             let e: int = skip_group(s, i)
-            if e < 0 is return Lexed { toks: toks, incomplete: true, err: "" } end
+            if e < 0 is return unclosed(s, i) end
             toks.push(tok("word", s[i..e], i))
             i = e
-        elsif is_meta(c) is
+        elsif c == "!" && at_command_start(toks) && negated_group(s, i) is
+            toks.push(tok("word", "!", i))
+            i += 1
+        elsif is_meta(c) && !procsub_at(s, i) is
             let op: string = operator_at(s, i)
             if op == "<<" || op == "<<-" is pending.push(toks.len()) end
             toks.push(tok("op", op, i))
             i += op.len()
         else is
             let e: int = word_end(s, i)
-            if e < 0 is return Lexed { toks: toks, incomplete: true, err: "" } end
+            if e < 0 is return unclosed(s, i) end
             let w: string = s[i..e]
             if e < n && (s[e..e + 1] == "<" || s[e..e + 1] == ">") && all_digits(w) is
                 let op: string = operator_at(s, e)
@@ -266,5 +327,5 @@ pub fn lex(s: string) -> Lexed is
     end
     let waiting: bool = pending.len() > 0
     toks.push(tok("eof", "", n))
-    return Lexed { toks: toks, incomplete: waiting, err: "" }
+    return lex_fail(toks, waiting, "", n, "")
 end
