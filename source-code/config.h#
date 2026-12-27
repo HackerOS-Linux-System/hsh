@@ -85,6 +85,19 @@ fn apply_scripts_key(mut cfg: HshConfig, key: string, value: string) -> HshConfi
     return cfg
 end
 
+;; `"vi"   # komentarz` -> `"vi"`; `#` wewnątrz cudzysłowów zostaje
+fn without_comment(v: string) -> string is
+    if v.starts_with("\"") || v.starts_with("'") is
+        let q: string = v[0..1]
+        let close: int = v[1..v.len()].index_of(q)
+        if close >= 0 is return v[0..close + 2] end
+        return v
+    end
+    let at: int = v.index_of(" #")
+    if at >= 0 is return v[0..at].trim() end
+    return v
+end
+
 pub fn load_hshrc(sh: &mut state::Shell, path: string) -> HshConfig is
     let mut cfg: HshConfig = config_default()
     if !fs::exists(path) is return cfg end
@@ -102,7 +115,7 @@ pub fn load_hshrc(sh: &mut state::Shell, path: string) -> HshConfig is
         let eq: int = line.index_of("=")
         if eq < 0 is continue end
         let key: string = line[0..eq].trim()
-        let value: string = util::strip_quotes(line[eq + 1..line.len()].trim())
+        let value: string = util::strip_quotes(without_comment(line[eq + 1..line.len()].trim()))
         if section == "env" is state::export_var(sh, key, value) end
         if section == "aliases" is state::set_alias(sh, key, value) end
         if section == "shell" is cfg = apply_shell_key(cfg, key, value) end
