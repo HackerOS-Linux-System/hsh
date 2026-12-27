@@ -1,0 +1,487 @@
+using: 2027
+;; hsh :: textcmds — wbudowane `test`/`[`, `echo`, `printf`, `read`, `mapfile`.
+;; Gorące ścieżki liczone po stronie C: runtime H# nie zwalnia napisów, więc każdy
+;; zbędny napis zostaje w pamięci do końca procesu.
+
+mod sys
+mod state
+
+extern static [c] is
+    include "stdlib.h"
+    include "stdio.h"
+    include "string.h"
+    include "errno.h"
+    include "unistd.h"
+    include "time.h"
+    include "termios.h"
+    include "poll.h"
+    include "sys/stat.h"
+    include "ctype.h"
+
+    fn argv_new_c(n: i32) -> ptr = "calloc(n + 1, sizeof(char*))"
+    fn argv_set_c(a: ptr, i: i32, s: string) = "((const char**)a)[i] = s"
+    fn argv_free_c(a: ptr) = "free((void*)a)"
+
+    fn buf_new_c() -> ptr = "{ void** h = (void**)calloc(3, sizeof(void*)); h[0] = open_memstream((char**)&h[1], (size_t*)&h[2]); return (void*)h; }"
+    fn buf_len_c(b: ptr) -> int = "{ void** h = (void**)b; fflush((FILE*)h[0]); return (long long)(size_t)h[2]; }"
+    fn buf_str_c(b: ptr) -> string = "{ static char* keep = 0; void** h = (void**)b; fflush((FILE*)h[0]); free(keep); keep = strdup((char*)h[1]); return keep; }"
+    fn buf_write_c(b: ptr, fd: i32) -> i32 = "{ void** h = (void**)b; fflush((FILE*)h[0]); fflush(NULL); char* p = (char*)h[1]; size_t n = (size_t)h[2], o = 0; while (o < n) { ssize_t w = write(fd, p + o, n - o); if (w < 0 && errno == EINTR) continue; if (w <= 0) return 1; o += w; } return 0; }"
+    fn buf_free_c(b: ptr) = "{ void** h = (void**)b; fclose((FILE*)h[0]); free(h[1]); free(h); }"
+
+    ;; mode 0: $'...' (argv[0]); mode 1: echo -e (wszystkie argumenty); mode 2: printf (argv[0] = format)
+    ;; zwraca: bit 0 = błąd, bit 1 = `\c` (przerwij wyjście)
+    fn format_c(b: ptr, argv: ptr, argc: i32, mode: i32) -> i32 = "{ FILE* f = (FILE*)((void**)b)[0]; const char** av = (const char**)argv; int status = 0, stop = 0; auto hexv = [](int c) -> int { if (c >= '0' && c <= '9') return c - '0'; if (c >= 'a' && c <= 'f') return c - 'a' + 10; if (c >= 'A' && c <= 'F') return c - 'A' + 10; return -1; }; auto utf = [&](FILE* o, unsigned long cp) { if (cp < 0x80) fputc((int)cp, o); else if (cp < 0x800) { fputc(0xC0 | (cp >> 6), o); fputc(0x80 | (cp & 63), o); } else if (cp < 0x10000) { fputc(0xE0 | (cp >> 12), o); fputc(0x80 | ((cp >> 6) & 63), o); fputc(0x80 | (cp & 63), o); } else { fputc(0xF0 | (cp >> 18), o); fputc(0x80 | ((cp >> 12) & 63), o); fputc(0x80 | ((cp >> 6) & 63), o); fputc(0x80 | (cp & 63), o); } }; auto esc = [&](FILE* o, const char* p, int m) -> const char* { int c = *p; if (!c) { fputc(92, o); return p; } p++; switch (c) { case 'a': fputc(7, o); return p; case 'b': fputc(8, o); return p; case 'e': case 'E': fputc(27, o); return p; case 'f': fputc(12, o); return p; case 'n': fputc(10, o); return p; case 'r': fputc(13, o); return p; case 't': fputc(9, o); return p; case 'v': fputc(11, o); return p; case 92: fputc(92, o); return p; default: break; } if ((c == 39 || c == 34) && m != 1) { fputc(c, o); return p; } if (c == 'c') { if (m == 1) { stop = 1; return p; } if (m == 0 && *p) { fputc((*p) & 31, o); return p + 1; } } if (c == 'x' || c == 'u' || c == 'U') { int max = c == 'x' ? 2 : (c == 'u' ? 4 : 8); unsigned long v = 0; int n = 0; while (n < max && hexv(*p) >= 0) { v = v * 16 + hexv(*p); p++; n++; } if (n) { if (c == 'x') fputc((int)v, o); else utf(o, v); return p; } } if (c >= '0' && c <= '7') { int v = 0, n = 0; const char* q = p - 1; if (m == 1) { if (c != '0') { fputc(92, o); fputc(c, o); return p; } q = p; } while (n < 3 && *q >= '0' && *q <= '7') { v = v * 8 + (*q - '0'); q++; n++; } fputc(v & 255, o); return q; } fputc(92, o); fputc(c, o); return p; }; auto run = [&](FILE* o, const char* s, int m) { while (*s && !stop) { if (*s == 92) s = esc(o, s + 1, m); else fputc(*s++, o); } }; if (mode == 0) { run(f, av[0], 0); return 0; } if (mode == 1) { for (int i = 0; i < argc && !stop; i++) { if (i) fputc(' ', f); run(f, av[i], 1); } return stop ? 2 : 0; } const char* fmt = av[0]; int next = 1; auto take = [&]() -> const char* { return next < argc ? av[next++] : 0; }; auto toint = [&](const char* a) -> long long { if (!a || !*a) return 0; if (*a == 39 || *a == 34) return (unsigned char)a[1]; char* end = 0; errno = 0; long long v = strtoll(a, &end, 0); if (*end || errno) { fprintf(stderr, \"hsh: printf: %s: niepoprawna liczba\\n\", a); status = 1; } return v; }; while (1) { int used = next; const char* p = fmt; while (*p && !stop) { if (*p == 92) { p = esc(f, p + 1, 2); continue; } if (*p != '%') { fputc(*p++, f); continue; } p++; if (*p == '%') { fputc('%', f); p++; continue; } char spec[96]; int sn = 0; spec[sn++] = '%'; while (*p && strchr(\"-+ #0\", *p) && sn < 8) spec[sn++] = *p++; for (int part = 0; part < 2; part++) { if (part == 1) { if (*p != '.') break; spec[sn++] = *p++; } if (*p == '*') { sn += snprintf(spec + sn, 24, \"%lld\", toint(take())); p++; } else while (*p >= '0' && *p <= '9' && sn < 60) spec[sn++] = *p++; } if (*p == '(') { const char* e = strchr(p, ')'); if (e && e[1] == 'T' && e - p < 200) { char tf[256]; memcpy(tf, p + 1, e - p - 1); tf[e - p - 1] = 0; const char* a = take(); time_t t = (!a || strcmp(a, \"-1\") == 0) ? time(0) : (time_t)toint(a); char out[512]; struct tm tmv; localtime_r(&t, &tmv); size_t n = strftime(out, sizeof out, tf, &tmv); out[n] = 0; spec[sn++] = 's'; spec[sn] = 0; fprintf(f, spec, out); p = e + 2; continue; } } char c = *p ? *p++ : 0; if (c == 's') { const char* a = take(); spec[sn++] = 's'; spec[sn] = 0; fprintf(f, spec, a ? a : \"\"); } else if (c == 'b') { const char* a = take(); run(f, a ? a : \"\", 1); } else if (c == 'c') { const char* a = take(); if (a && *a) { int l = 1; while ((a[l] & 0xC0) == 0x80) l++; fwrite(a, 1, l, f); } } else if (c == 'q') { const char* a = take(); if (!a) a = \"\"; if (!*a) { fputs(\"''\", f); continue; } int ctl = 0; for (const char* q = a; *q; q++) if ((unsigned char)*q < 32 || *q == 127) ctl = 1; if (ctl) { fputs(\"$'\", f); for (const char* q = a; *q; q++) { unsigned char u = *q; if (u == 10) fputs(\"\\\\n\", f); else if (u == 9) fputs(\"\\\\t\", f); else if (u == 13) fputs(\"\\\\r\", f); else if (u == 27) fputs(\"\\\\E\", f); else if (u == 39 || u == 92) { fputc(92, f); fputc(u, f); } else if (u < 32 || u == 127) fprintf(f, \"\\\\%03o\", u); else fputc(u, f); } fputc(39, f); } else { for (const char* q = a; *q; q++) { unsigned char u = *q; if (u < 128 && !(isalnum(u)) && !strchr(\"_-./=:@%+\", u)) { if (!((u == '~' || u == '#') && q != a)) fputc(92, f); } fputc(u, f); } } } else if (c && strchr(\"diouxX\", c)) { long long v = toint(take()); spec[sn++] = 'l'; spec[sn++] = 'l'; spec[sn++] = c; spec[sn] = 0; fprintf(f, spec, v); } else if (c && strchr(\"eEfFgGaA\", c)) { const char* a = take(); double v = 0; if (a && *a) { char* end = 0; v = strtod(a, &end); if (*end) { fprintf(stderr, \"hsh: printf: %s: niepoprawna liczba\\n\", a); status = 1; } } spec[sn++] = c; spec[sn] = 0; fprintf(f, spec, v); } else { fprintf(stderr, \"hsh: printf: zła specyfikacja formatu\\n\"); return 1; } } if (stop || next >= argc || next == used) break; } return status; }"
+
+    ;; rekord do `delim`: pierwszy znak "1" = znaleziono ogranicznik, "0" = koniec wejścia
+    fn record_c(fd: i32, delim: i32, max: int, ms: int) -> string = "{ static char* b = 0; static size_t cap = 0; size_t n = 1; long long chars = 0; int found = 0, late = 0; struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0); if (!cap) { cap = 256; b = (char*)malloc(cap); } while (1) { if (max >= 0 && chars >= max) { found = 1; break; } if (ms >= 0) { struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1); long long left = ms - ((t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_nsec - t0.tv_nsec) / 1000000); struct pollfd pf; pf.fd = fd; pf.events = POLLIN; pf.revents = 0; int pr = poll(&pf, 1, left > 0 ? (int)left : 0); if (pr < 0 && errno == EINTR) continue; if (pr == 0) { late = 1; break; } } unsigned char c; ssize_t r = read(fd, &c, 1); if (r < 0 && errno == EINTR) continue; if (r <= 0) break; if (c == (unsigned char)delim) { found = 1; break; } if (c == 0) continue; if (n + 8 > cap) { cap *= 2; b = (char*)realloc(b, cap); } b[n++] = c; if ((c & 0xC0) != 0x80) chars++; if (max >= 0 && chars >= max && c >= 0xC0) { unsigned char d; int need = c >= 0xF0 ? 3 : (c >= 0xE0 ? 2 : 1); while (need-- > 0 && n + 2 < cap && read(fd, &d, 1) == 1) b[n++] = d; } } b[0] = late ? '2' : (found ? '1' : '0'); b[n] = 0; return b; }"
+    ;; podział wg IFS dla `read`: pole nr k; "1"+pole albo "" gdy takiego nie ma. count = liczba zmiennych (0 = bez limitu)
+    fn field_c(line: string, ifs: string, raw: i32, count: i32, k: i32) -> string = "{ static char* out = 0; free(out); size_t n = strlen(line); char* t = (char*)malloc(n + 2); char* q = (char*)calloc(n + 2, 1); size_t m = 0; for (size_t i = 0; i < n; i++) { if (!raw && line[i] == 92) { if (i + 1 < n) { i++; t[m] = line[i]; q[m] = 1; m++; } continue; } t[m] = line[i]; m++; } t[m] = 0; auto isd = [&](size_t i) { return !q[i] && strchr(ifs, t[i]) != 0; }; auto isw = [&](size_t i) { return isd(i) && (t[i] == ' ' || t[i] == 9 || t[i] == 10); }; size_t i = 0; while (i < m && isw(i)) i++; auto delim = [&](size_t j) { while (j < m && isw(j)) j++; if (j < m && isd(j) && !isw(j)) { j++; while (j < m && isw(j)) j++; } return j; }; size_t s = i, e = i; int j = 0; int have = 0; while (1) { if (count > 0 && j == count - 1) { s = i; size_t x = i; while (x < m && !isd(x)) x++; if (delim(x) >= m) { e = x; } else { e = m; while (e > s && isw(e - 1)) e--; } have = j == k; break; } if (i >= m) break; s = i; while (i < m && !isd(i)) i++; e = i; if (j == k) { have = 1; break; } i = delim(i); j++; } if (!have) { out = strdup(\"\"); } else { out = (char*)malloc(e - s + 2); out[0] = '1'; memcpy(out + 1, t + s, e - s); out[e - s + 1] = 0; } free(t); free(q); return out; }"
+    fn millis_c(s: string) -> int = "{ char* end = 0; double v = strtod(s, &end); if (end == s || *end || !(v >= 0) || v > 1e9) return -1; long long ms = (long long)(v * 1000); return (ms == 0 && v > 0) ? 1 : ms; }"
+    fn readable_c(fd: i32) -> i32 = "{ struct pollfd p; p.fd = fd; p.events = POLLIN; p.revents = 0; return poll(&p, 1, 0) > 0; }"
+    fn odd_backslash_c(s: string) -> i32 = "{ size_t n = strlen(s), k = 0; while (k < n && s[n - 1 - k] == 92) k++; return (int)(k & 1); }"
+    fn echo_off_c(fd: i32, silent: i32, cbreak: i32) -> ptr = "{ struct termios* t = (struct termios*)calloc(1, sizeof(struct termios)); if (tcgetattr(fd, t) != 0) { free(t); return (void*)0; } struct termios q = *t; if (silent) q.c_lflag &= ~ECHO; if (cbreak) { q.c_lflag &= ~ICANON; q.c_cc[VMIN] = 1; q.c_cc[VTIME] = 0; } tcsetattr(fd, TCSAFLUSH, &q); return (void*)t; }"
+    fn echo_on_c(fd: i32, t: ptr) = "{ if (t) { tcsetattr(fd, TCSADRAIN, (struct termios*)t); free((void*)t); } }"
+    fn same_file_c(a: string, b: string) -> i32 = "{ struct stat x, y; return stat(a, &x) == 0 && stat(b, &y) == 0 && x.st_dev == y.st_dev && x.st_ino == y.st_ino; }"
+    fn mode_c(op: i32, p: string) -> i32 = "{ struct stat s; if (stat(p, &s) != 0) return 0; if (op == 'b') return S_ISBLK(s.st_mode); if (op == 'c') return S_ISCHR(s.st_mode); if (op == 'p') return S_ISFIFO(s.st_mode); if (op == 'S') return S_ISSOCK(s.st_mode); if (op == 'g') return (s.st_mode & S_ISGID) != 0; if (op == 'u') return (s.st_mode & S_ISUID) != 0; if (op == 'k') return (s.st_mode & S_ISVTX) != 0; if (op == 'O') return s.st_uid == geteuid(); if (op == 'G') return s.st_gid == getegid(); return 0; }"
+end
+
+extern static [c] is
+    include "stdio.h"
+    include "string.h"
+    fn buf_add(b: ptr, s: string) = "fputs(s, (FILE*)((void**)b)[0])"
+    ;; 0 = to nie flaga; 1 = flaga, 2 = -n, 4 = -e, 8 = -E
+    fn echo_flag(s: string) -> i32 = "{ if (s[0] != '-' || !s[1]) return 0; int r = 1; for (const char* p = s + 1; *p; p++) { if (*p == 'n') r |= 2; else if (*p == 'e') r = (r | 4) & ~8; else if (*p == 'E') r = (r | 8) & ~4; else return 0; } return r; }"
+end
+
+pub fn record(fd: int, delim: int, max: int) -> (string, bool) is
+    let r: string = record_c(fd, delim, max, -1)
+    return (r[1..r.len()], r[0..1] == "1")
+end
+
+fn make_argv(list: [string], from: int) -> int is
+    let n: int = list.len() - from
+    let a: int = argv_new_c(n)
+    let mut i: int = 0
+    while i < n is
+        argv_set_c(a, i, list[from + i])
+        i += 1
+    end
+    return a
+end
+
+;; dekoduje wnętrze `$'...'`
+pub fn ansi(s: string) -> string is
+    let one: [string] = [s]
+    let b: int = buf_new_c()
+    let a: int = make_argv(one, 0)
+    format_c(b, a, 1, 0)
+    let out: string = buf_str_c(b)
+    argv_free_c(a)
+    buf_free_c(b)
+    return out
+end
+
+fn emit(sh: &mut state::Shell, b: int, who: string) is
+    if buf_write_c(b, 1) != 0 is
+        state::report(sh, who + ": błąd zapisu")
+        sh.status = 1
+    end
+end
+
+pub fn echo(sh: &mut state::Shell, argv: [string]) is
+    let mut at: int = 1
+    let mut newline: bool = true
+    let mut escapes: bool = false
+    while at < argv.len() is
+        let flag: int = echo_flag(argv[at])
+        if flag == 0 is break end
+        if (flag & 2) != 0 is newline = false end
+        if (flag & 4) != 0 is escapes = true end
+        if (flag & 8) != 0 is escapes = false end
+        at += 1
+    end
+    let b: int = buf_new_c()
+    let a: int = make_argv(argv, at)
+    let n: int = argv.len() - at
+    let mut stopped: bool = false
+    if escapes is
+        stopped = (format_c(b, a, n, 1) & 2) != 0
+    else is
+        let mut i: int = at
+        while i < argv.len() is
+            if i > at is buf_add(b, " ") end
+            buf_add(b, argv[i])
+            i += 1
+        end
+    end
+    if newline && !stopped is buf_add(b, "\n") end
+    emit(sh, b, "echo")
+    argv_free_c(a)
+    buf_free_c(b)
+end
+
+pub fn printf(sh: &mut state::Shell, argv: [string]) is
+    let mut at: int = 1
+    let mut into: string = ""
+    if at + 1 < argv.len() && argv[at] == "-v" is
+        into = argv[at + 1]
+        at += 2
+    end
+    if at < argv.len() && argv[at] == "--" is at += 1 end
+    if at >= argv.len() is
+        state::report(sh, "printf: użycie: printf [-v zmienna] format [argumenty]")
+        sh.status = 2
+        return
+    end
+    let b: int = buf_new_c()
+    let a: int = make_argv(argv, at)
+    if (format_c(b, a, argv.len() - at, 2) & 1) != 0 is sh.status = 1 end
+    if into == "" is
+        emit(sh, b, "printf")
+    else is
+        let value: string = buf_str_c(b)
+        let br: int = into.index_of("[")
+        if br > 0 && into.ends_with("]") is
+            state::set_elem(sh, into[0..br], into[br + 1..into.len() - 1], value)
+        elsif state::is_name(into) is
+            state::set(sh, into, value)
+        else is
+            state::report(sh, "printf: zła nazwa zmiennej: " + into)
+            sh.status = 2
+        end
+    end
+    argv_free_c(a)
+    buf_free_c(b)
+end
+
+;; ── test / [ ───────────────────────────────────────────────────────────────
+
+struct T is
+    a: [string]
+    i: int
+    end_at: int
+    err: string
+end
+
+fn is_unary(s: string) -> bool is
+    return s.len() == 2 && s.starts_with("-") && "nzefdrwxsLhbcpSguktvOG".contains(s[1..2])
+end
+
+fn is_binary(s: string) -> bool is
+    return s == "=" || s == "==" || s == "!=" || s == "<" || s == ">" || s == "-eq" || s == "-ne" || s == "-lt" || s == "-le" || s == "-gt" || s == "-ge" || s == "-nt" || s == "-ot" || s == "-ef"
+end
+
+fn integer(t: &mut T, s: string) -> int is
+    let mut v: string = s.trim()
+    if v.starts_with("+") is v = v[1..v.len()] end
+    if !state::is_number(v) is
+        t.err = s + ": oczekiwano liczby całkowitej"
+        return 0
+    end
+    return v.parse_int()
+end
+
+fn unary(sh: &mut state::Shell, op: string, v: string) -> bool is
+    if op == "-n" is return v != "" end
+    if op == "-z" is return v == "" end
+    if op == "-v" is return state::has_var(sh, v) end
+    if op == "-t" is return state::is_number(v) && sys::isatty(v.parse_int()) end
+    let letter: string = op[1..2]
+    if "bcpSgukOG".contains(letter) is return mode_c(sys::ord(letter, 0), v) == 1 end
+    return sys::test_file(letter, v)
+end
+
+fn binary(t: &mut T, l: string, op: string, r: string) -> bool is
+    if op == "=" || op == "==" is return l == r end
+    if op == "!=" is return l != r end
+    if op == "<" is return sys::compare(l, r) < 0 end
+    if op == ">" is return sys::compare(l, r) > 0 end
+    if op == "-nt" is return sys::newer(l, r) end
+    if op == "-ot" is return sys::newer(r, l) end
+    if op == "-ef" is return same_file_c(l, r) == 1 end
+    let a: int = integer(t, l)
+    let b: int = integer(t, r)
+    if op == "-eq" is return a == b end
+    if op == "-ne" is return a != b end
+    if op == "-lt" is return a < b end
+    if op == "-le" is return a <= b end
+    if op == "-gt" is return a > b end
+    return a >= b
+end
+
+fn primary(sh: &mut state::Shell, t: &mut T) -> bool is
+    if t.i >= t.end_at is
+        t.err = "brakuje argumentu"
+        return false
+    end
+    let w: string = t.a[t.i]
+    let left: int = t.end_at - t.i
+    if left >= 3 && is_binary(t.a[t.i + 1]) is
+        let op: string = t.a[t.i + 1]
+        let r: string = t.a[t.i + 2]
+        t.i += 3
+        return binary(t, w, op, r)
+    end
+    if w == "(" && left >= 2 is
+        t.i += 1
+        let v: bool = either(sh, t)
+        if t.i < t.end_at && t.a[t.i] == ")" is t.i += 1 else is t.err = "brakuje `)`" end
+        return v
+    end
+    if left >= 2 && is_unary(w) is
+        let r: string = t.a[t.i + 1]
+        t.i += 2
+        return unary(sh, w, r)
+    end
+    t.i += 1
+    return w != ""
+end
+
+fn negation(sh: &mut state::Shell, t: &mut T) -> bool is
+    if t.i < t.end_at - 1 && t.a[t.i] == "!" is
+        t.i += 1
+        return !negation(sh, t)
+    end
+    return primary(sh, t)
+end
+
+fn both(sh: &mut state::Shell, t: &mut T) -> bool is
+    let mut v: bool = negation(sh, t)
+    while t.err == "" && t.i < t.end_at && t.a[t.i] == "-a" is
+        t.i += 1
+        let r: bool = negation(sh, t)
+        v = v && r
+    end
+    return v
+end
+
+fn either(sh: &mut state::Shell, t: &mut T) -> bool is
+    let mut v: bool = both(sh, t)
+    while t.err == "" && t.i < t.end_at && t.a[t.i] == "-o" is
+        t.i += 1
+        let r: bool = both(sh, t)
+        v = v || r
+    end
+    return v
+end
+
+pub fn test(sh: &mut state::Shell, argv: [string]) is
+    let mut last: int = argv.len()
+    if argv[0] == "[" is
+        if argv[last - 1] != "]" is
+            state::report(sh, "[: brakuje `]`")
+            sh.status = 2
+            return
+        end
+        last -= 1
+    end
+    let n: int = last - 1
+    if n == 0 is
+        sh.status = 1
+        return
+    end
+    let mut t: T = T { a: argv, i: 1, end_at: last, err: "" }
+    let mut v: bool = false
+    ;; reguły POSIX dla 1 i 3 argumentów, zanim `!`/`(` zostaną uznane za operatory
+    if n == 1 is
+        v = argv[1] != ""
+        t.i = last
+    elsif n == 3 && is_binary(argv[2]) is
+        v = binary(&mut t, argv[1], argv[2], argv[3])
+        t.i = last
+    else is
+        v = either(sh, &mut t)
+    end
+    if t.err == "" && t.i < last is t.err = "za dużo argumentów" end
+    if t.err != "" is
+        state::report(sh, argv[0] + ": " + t.err)
+        sh.status = 2
+        return
+    end
+    if v is sh.status = 0 else is sh.status = 1 end
+end
+
+;; ── read / mapfile ─────────────────────────────────────────────────────────
+
+fn ifs_of(sh: &mut state::Shell) -> string is
+    if state::has_var(sh, "IFS") is return state::get(sh, "IFS") end
+    return " \t\n"
+end
+
+fn option_value(argv: [string], i: int, k: int) -> (string, int) is
+    let w: string = argv[i]
+    if k + 1 < w.len() is return (w[k + 1..w.len()], i) end
+    if i + 1 < argv.len() is return (argv[i + 1], i + 1) end
+    return ("", i)
+end
+
+pub fn read(sh: &mut state::Shell, argv: [string]) is
+    let mut raw: bool = false
+    let mut silent: bool = false
+    let mut into: string = ""
+    let mut fd: int = 0
+    let mut delim: int = 10
+    let mut max: int = -1
+    let mut ms: int = -1
+    let mut vars: [string] = []
+    let mut i: int = 1
+    while i < argv.len() is
+        let w: string = argv[i]
+        if vars.len() > 0 || !w.starts_with("-") || w.len() < 2 is
+            vars.push(w)
+            i += 1
+            continue
+        end
+        let mut k: int = 1
+        while k < w.len() is
+            let f: string = w[k..k + 1]
+            if f == "r" is
+                raw = true
+            elsif f == "s" is
+                silent = true
+            elsif f == "a" || f == "p" || f == "d" || f == "n" || f == "u" || f == "t" is
+                let (value, next) = option_value(argv, i, k)
+                i = next
+                if f == "a" is into = value end
+                if f == "t" is
+                    ms = millis_c(value)
+                    if ms < 0 is
+                        state::report(sh, "read: zły limit czasu: " + value)
+                        sh.status = 1
+                        return
+                    end
+                end
+                if f == "p" && sys::isatty(fd) is
+                    sys::flush()
+                    sys::err_text(value)
+                end
+                if f == "d" is
+                    if value == "" is delim = 0 else is delim = sys::ord(value, 0) end
+                end
+                if f == "n" && state::is_number(value) is max = value.parse_int() end
+                if f == "u" && state::is_number(value) is fd = value.parse_int() end
+                break
+            else is
+                state::report(sh, "read: nieobsługiwana opcja -" + f)
+                sh.status = 2
+                return
+            end
+            k += 1
+        end
+        i += 1
+    end
+
+    ;; `-t 0` tylko sprawdza, czy jest co czytać
+    if ms == 0 is
+        if readable_c(fd) == 1 is sh.status = 0 else is sh.status = 1 end
+        return
+    end
+    let mut saved: int = 0
+    let mut quiet: int = 0
+    let mut cbreak: int = 0
+    if silent is quiet = 1 end
+    if max >= 0 is cbreak = 1 end
+    let touched: bool = (silent || max >= 0) && sys::isatty(fd)
+    if touched is saved = echo_off_c(fd, quiet, cbreak) end
+    let got_raw: string = record_c(fd, delim, max, ms)
+    let late: bool = got_raw[0..1] == "2"
+    let mut line: string = got_raw[1..got_raw.len()]
+    let mut complete: bool = got_raw[0..1] == "1"
+    while !raw && complete && max < 0 && delim == 10 && odd_backslash_c(line) == 1 is
+        let (more, ok) = record(fd, delim, -1)
+        line = line[0..line.len() - 1] + more
+        complete = ok
+    end
+    if touched is echo_on_c(fd, saved) end
+    if complete is sh.status = 0 else is sh.status = 1 end
+    if late is sh.status = 142 end
+
+    let mut r: int = 0
+    if raw is r = 1 end
+    if into != "" is
+        if state::new_array(sh, into, false) is
+            let ifs: string = ifs_of(sh)
+            let mut n: int = 0
+            while true is
+                let got: string = field_c(line, ifs, r, 0, n)
+                if got == "" is break end
+                state::set_elem(sh, into, to_string(n), got[1..got.len()])
+                n += 1
+            end
+        end
+        return
+    end
+    if vars.len() == 0 is
+        state::set(sh, "REPLY", line)
+        return
+    end
+    let ifs: string = ifs_of(sh)
+    let mut j: int = 0
+    while j < vars.len() is
+        let got: string = field_c(line, ifs, r, vars.len(), j)
+        if got == "" is state::set(sh, vars[j], "") else is state::set(sh, vars[j], got[1..got.len()]) end
+        j += 1
+    end
+end
+
+pub fn mapfile(sh: &mut state::Shell, argv: [string]) is
+    let mut strip: bool = false
+    let mut limit: int = 0
+    let mut skip: int = 0
+    let mut origin: int = -1
+    let mut delim: int = 10
+    let mut fd: int = 0
+    let mut name: string = "MAPFILE"
+    let mut i: int = 1
+    while i < argv.len() is
+        let w: string = argv[i]
+        if !w.starts_with("-") || w.len() < 2 is
+            name = w
+            i += 1
+            continue
+        end
+        let f: string = w[1..2]
+        if f == "t" is
+            strip = true
+        elsif f == "n" || f == "s" || f == "O" || f == "d" || f == "u" is
+            let (value, next) = option_value(argv, i, 1)
+            i = next
+            if f == "d" is
+                if value == "" is delim = 0 else is delim = sys::ord(value, 0) end
+            elsif !state::is_number(value) is
+                state::report(sh, argv[0] + ": zła liczba: " + value)
+                sh.status = 1
+                return
+            else is
+                if f == "n" is limit = value.parse_int() end
+                if f == "s" is skip = value.parse_int() end
+                if f == "O" is origin = value.parse_int() end
+                if f == "u" is fd = value.parse_int() end
+            end
+        else is
+            state::report(sh, argv[0] + ": nieobsługiwana opcja -" + f)
+            sh.status = 2
+            return
+        end
+        i += 1
+    end
+    if origin < 0 is
+        if !state::new_array(sh, name, false) is return end
+        origin = 0
+    end
+    let mut got: int = 0
+    while limit == 0 || got < limit is
+        let (text, found) = record(fd, delim, -1)
+        if !found && text == "" is break end
+        if skip > 0 is
+            skip -= 1
+        else is
+            let mut value: string = text
+            if !strip && found && delim != 0 is value = text + sys::chr(delim) end
+            state::set_elem(sh, name, to_string(origin + got), value)
+            got += 1
+        end
+        if !found is break end
+    end
+    sh.status = 0
+end
