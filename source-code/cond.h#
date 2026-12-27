@@ -136,7 +136,7 @@ pub fn eval(sh: &mut state::Shell, words: [string]) -> int is
     let v: bool = either(sh, &mut c)
     if c.err == "" && c.i < c.w.len() is c.err = "[[: nieoczekiwane `" + c.w[c.i] + "`" end
     if c.err != "" is
-        sys::err_line("hsh: " + c.err)
+        state::report(sh, c.err)
         return 2
     end
     if v is return 0 end
