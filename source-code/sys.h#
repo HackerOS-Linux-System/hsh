@@ -22,6 +22,38 @@ extern static [c] is
     include "sys/file.h"
     include "time.h"
     include "sys/resource.h"
+    include "pwd.h"
+    ;; czy wzorzec zawiera niezacytowaną grupę `?( *( +( @( !(`
+    fn is_ext_c(p: string) -> i32 = "{ for (size_t i = 0; p[i]; i++) { if (p[i] == 92) { if (p[i + 1]) i++; continue; } if (strchr(\"?*+@!\", p[i]) && p[i + 1] == '(') return 1; } return 0; }"
+    ;; fnmatch z grupami extglob (libc na musl ich nie zna)
+    fn extmatch_c(pat: string, str: string) -> i32 = "{ long long budget = 2000000; auto step = [](const char* s, const char* se) { if (s < se) { s++; while (s < se && (*s & 0xC0) == 0x80) s++; } return s; }; auto brk = [](const char* p, const char* pe) -> const char* { const char* q = p + 1; if (q < pe && (*q == '!' || *q == '^')) q++; if (q < pe && *q == ']') q++; while (q < pe && *q != ']') { if (*q == '[' && q + 1 < pe && (q[1] == ':' || q[1] == '.' || q[1] == '=')) { char m = q[1]; const char* r = q + 2; while (r + 1 < pe && !(*r == m && r[1] == ']')) r++; if (r + 1 < pe) { q = r + 2; continue; } } if (*q == 92 && q + 1 < pe) q++; q++; } return q < pe ? q : 0; }; auto scan = [&](const char* p, const char* pe) -> const char* { int depth = 0; while (p < pe) { if (*p == 92 && p + 1 < pe) { p += 2; continue; } if (*p == '[') { const char* e = brk(p, pe); if (e) { p = e + 1; continue; } } if (*p == '(') depth++; else if (*p == ')') { if (depth == 0) return p; depth--; } else if (*p == '|' && depth == 0) return p; p++; } return 0; }; auto m = [&](auto& self, const char* p, const char* pe, const char* s, const char* se) -> bool { if (--budget < 0) return false; if (p == pe) return s == se; char c = *p; if (p + 1 < pe && p[1] == '(' && strchr(\"?*+@!\", c)) { const char* q = scan(p + 2, pe); while (q && *q == '|') q = scan(q + 1, pe); if (q) { const char* close = q; const char* rest = close + 1; auto alt = [&](const char* a, const char* b) -> bool { const char* x = p + 2; while (1) { const char* y = scan(x, close + 1); if (!y) return false; if (self(self, x, y, a, b)) return true; if (y == close) return false; x = y + 1; } }; if (c == '!') { for (const char* mid = s;; mid = step(mid, se)) { if (!alt(s, mid) && self(self, rest, pe, mid, se)) return true; if (mid == se) return false; } } if ((c == '?' || c == '*') && self(self, rest, pe, s, se)) return true; for (const char* mid = s;; mid = step(mid, se)) { if (alt(s, mid)) { if (self(self, rest, pe, mid, se)) return true; if ((c == '*' || c == '+') && mid > s && self(self, p, pe, mid, se)) return true; } if (mid == se) return false; } } } if (c == '*') { for (const char* mid = s;; mid = step(mid, se)) { if (self(self, p + 1, pe, mid, se)) return true; if (mid == se) return false; } } if (s >= se) return false; if (c == '?') return self(self, p + 1, pe, step(s, se), se); if (c == '[') { const char* e = brk(p, pe); if (e) { char set[256]; char one[8]; size_t n = e - p + 1; const char* nx = step(s, se); size_t l = nx - s; if (n >= sizeof set || l >= sizeof one) return false; memcpy(set, p, n); set[n] = 0; memcpy(one, s, l); one[l] = 0; return fnmatch(set, one, 0) == 0 && self(self, e + 1, pe, nx, se); } } if (c == 92 && p + 1 < pe) { p++; c = *p; } return c == *s && self(self, p + 1, pe, s + 1, se); }; return m(m, pat, pat + strlen(pat), str, str + strlen(str)); }"
+    fn unescape_c(s: string) -> string = "{ static char* out = 0; free(out); out = (char*)malloc(strlen(s) + 1); char* w = out; for (const char* p = s; *p; p++) { if (*p == 92 && p[1]) p++; *w++ = *p; } *w = 0; return out; }"
+    fn env_names_c() -> string = "{ static char* out = 0; free(out); size_t n = 1; for (char** e = environ; *e; e++) n += strlen(*e) + 1; out = (char*)malloc(n); size_t o = 0; for (char** e = environ; *e; e++) { const char* q = strchr(*e, '='); if (!q) continue; if (o) out[o++] = 1; memcpy(out + o, *e, q - *e); o += q - *e; } out[o] = 0; return out; }"
+    ;; wartość tak, jak pokazuje ją `declare -p`
+    fn dq_c(s: string) -> string = "{ static char* out = 0; free(out); size_t n = strlen(s); out = (char*)malloc(n * 4 + 8); size_t o = 0; int ctl = 0; for (size_t i = 0; i < n; i++) if ((unsigned char)s[i] < 32 || s[i] == 127) ctl = 1; if (ctl) out[o++] = '$'; out[o++] = ctl ? 39 : 34; for (size_t i = 0; i < n; i++) { unsigned char c = s[i]; if (ctl) { if (c == 10) { out[o++] = 92; out[o++] = 'n'; } else if (c == 9) { out[o++] = 92; out[o++] = 't'; } else if (c == 13) { out[o++] = 92; out[o++] = 'r'; } else if (c == 27) { out[o++] = 92; out[o++] = 'E'; } else if (c == 39 || c == 92) { out[o++] = 92; out[o++] = c; } else if (c < 32 || c == 127) { out[o++] = 92; out[o++] = '0' + (c >> 6); out[o++] = '0' + ((c >> 3) & 7); out[o++] = '0' + (c & 7); } else out[o++] = c; } else { if (c == 34 || c == 92 || c == '$' || c == '`') out[o++] = 92; out[o++] = c; } } out[o++] = ctl ? 39 : 34; out[o] = 0; return out; }"
+
+    fn signum_c(name: string) -> i32 = "{ static const char* n[] = {\"HUP\",\"INT\",\"QUIT\",\"ILL\",\"TRAP\",\"ABRT\",\"BUS\",\"FPE\",\"KILL\",\"USR1\",\"SEGV\",\"USR2\",\"PIPE\",\"ALRM\",\"TERM\",\"STKFLT\",\"CHLD\",\"CONT\",\"STOP\",\"TSTP\",\"TTIN\",\"TTOU\",\"URG\",\"XCPU\",\"XFSZ\",\"VTALRM\",\"PROF\",\"WINCH\",\"IO\",\"PWR\",\"SYS\"}; if (*name >= '0' && *name <= '9') { int v = atoi(name); return v < 65 ? v : -1; } if (strncasecmp(name, \"SIG\", 3) == 0) name += 3; if (strcasecmp(name, \"EXIT\") == 0) return 0; for (int i = 0; i < 31; i++) if (strcasecmp(name, n[i]) == 0) return i + 1; return -1; }"
+    fn signame_c(num: i32) -> string = "{ static const char* n[] = {\"EXIT\",\"HUP\",\"INT\",\"QUIT\",\"ILL\",\"TRAP\",\"ABRT\",\"BUS\",\"FPE\",\"KILL\",\"USR1\",\"SEGV\",\"USR2\",\"PIPE\",\"ALRM\",\"TERM\",\"STKFLT\",\"CHLD\",\"CONT\",\"STOP\",\"TSTP\",\"TTIN\",\"TTOU\",\"URG\",\"XCPU\",\"XFSZ\",\"VTALRM\",\"PROF\",\"WINCH\",\"IO\",\"PWR\",\"SYS\"}; return num >= 0 && num < 32 ? n[num] : \"\"; }"
+
+    fn getuid_c() -> i32 = "getuid()"
+    fn geteuid_c() -> i32 = "geteuid()"
+    fn getppid_c() -> i32 = "getppid()"
+    fn current_pid_c() -> i32 = "getpid()"
+    fn host_name_c() -> string = "{ static char b[256]; if (gethostname(b, sizeof b - 1) != 0) b[0] = 0; return b; }"
+    fn epoch_c() -> int = "(long long)time(0)"
+    fn seed_c() -> int = "{ struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (long long)(((unsigned)t.tv_nsec ^ ((unsigned)getpid() << 16) ^ (unsigned)t.tv_sec) & 0x7fffffff); }"
+    fn step_random_c(s: int) -> int = "(long long)(((unsigned long long)s * 1103515245ULL + 12345ULL) & 0x7fffffffULL)"
+    fn home_of_c(user: string) -> string = "{ struct passwd* p = getpwnam(user); return p ? p->pw_dir : \"\"; }"
+    fn open_new_c(path: string) -> i32 = "{ struct stat s; if (stat(path, &s) == 0) { if (S_ISREG(s.st_mode)) return -2; return open(path, O_WRONLY); } return open(path, O_WRONLY | O_CREAT | O_EXCL, 0666); }"
+    fn has_word_c(list: string, w: string) -> i32 = "{ size_t n = strlen(w); if (!n || strchr(w, ' ')) return 0; const char* p = list; while ((p = strstr(p, w)) != 0) { if ((p == list || p[-1] == ' ') && (p[n] == ' ' || p[n] == 0)) return 1; p += 1; } return 0; }"
+    ;; czy słowo wymaga jakiegokolwiek rozwinięcia
+    fn plain_c(w: string) -> i32 = "{ if (w[0] == '~') return 0; if (strstr(w, \"@(\") || strstr(w, \"+(\") || strstr(w, \"!(\")) return 0; if ((w[0] == '<' || w[0] == '>') && w[1] == '(') return 0; if (strpbrk(w, \"\\\\'\\\"$`*?{\")) return 0; const char* b = strchr(w, '['); return !(b && strchr(b + 1, ']')); }"
+    ;; czy wzorzec po usunięciu `\\x` naprawdę jest globem (samo `[` nim nie jest)
+    fn is_glob_c(p: string) -> i32 = "{ for (size_t i = 0; p[i]; i++) { if (p[i] == 92) { if (p[i + 1]) i++; continue; } if (p[i] == '*' || p[i] == '?') return 1; if ((p[i] == '@' || p[i] == '+' || p[i] == '!') && p[i + 1] == '(') return 1; if (p[i] == '[' && strchr(p + i + 1, ']')) return 1; } return 0; }"
+    fn has_any_c(s: string, set: string) -> i32 = "strpbrk(s, set) != 0"
+    fn count_nl_c(s: string, a: int, b: int) -> int = "{ long long n = 0; for (long long i = a; i < b && s[i]; i++) if (s[i] == 10) n++; return n; }"
+    ;; upper: 1 = na wielkie; all: 1 = wszystkie znaki; pat: pusty = każdy
+    fn recase_c(s: string, upper: i32, all: i32, pat: string) -> string = "{ static char* out = 0; free(out); size_t n = strlen(s); out = (char*)malloc(n * 2 + 8); size_t o = 0, i = 0; int first = 1; while (i < n) { unsigned char c = s[i]; int len = c < 0x80 ? 1 : (c >= 0xF0 ? 4 : (c >= 0xE0 ? 3 : (c >= 0xC0 ? 2 : 1))); if (i + len > n) len = 1; unsigned cp = len == 1 ? c : (c & (0x7F >> len)); for (int k = 1; k < len; k++) cp = (cp << 6) | (s[i + k] & 63); char one[8]; memcpy(one, s + i, len); one[len] = 0; if ((all || first) && (!pat[0] || fnmatch(pat, one, 0) == 0)) { if (cp < 128) cp = upper ? (cp >= 'a' && cp <= 'z' ? cp - 32 : cp) : (cp >= 'A' && cp <= 'Z' ? cp + 32 : cp); else { unsigned u = cp; if (upper) { if ((u >= 0xE0 && u <= 0xFE && u != 0xF7) || (u >= 0x3B1 && u <= 0x3C9 && u != 0x3C2) || (u >= 0x430 && u <= 0x44F)) cp = u - 32; else if (u == 0x3C2) cp = 0x3A3; else if (u >= 0x450 && u <= 0x45F) cp = u - 80; else if (u == 0xFF) cp = 0x178; else if (((u >= 0x100 && u <= 0x137) || (u >= 0x14A && u <= 0x177)) && (u & 1)) cp = u - 1; else if (((u >= 0x139 && u <= 0x148) || (u >= 0x179 && u <= 0x17E)) && !(u & 1)) cp = u - 1; } else { if ((u >= 0xC0 && u <= 0xDE && u != 0xD7) || (u >= 0x391 && u <= 0x3A9) || (u >= 0x410 && u <= 0x42F)) cp = u + 32; else if (u >= 0x400 && u <= 0x40F) cp = u + 80; else if (u == 0x178) cp = 0xFF; else if (((u >= 0x100 && u <= 0x137) || (u >= 0x14A && u <= 0x177)) && !(u & 1)) cp = u + 1; else if (((u >= 0x139 && u <= 0x148) || (u >= 0x179 && u <= 0x17E)) && (u & 1)) cp = u + 1; } } if (cp < 0x80) out[o++] = cp; else if (cp < 0x800) { out[o++] = 0xC0 | (cp >> 6); out[o++] = 0x80 | (cp & 63); } else if (cp < 0x10000) { out[o++] = 0xE0 | (cp >> 12); out[o++] = 0x80 | ((cp >> 6) & 63); out[o++] = 0x80 | (cp & 63); } else { out[o++] = 0xF0 | (cp >> 18); out[o++] = 0x80 | ((cp >> 12) & 63); out[o++] = 0x80 | ((cp >> 6) & 63); out[o++] = 0x80 | (cp & 63); } } else { memcpy(out + o, one, len); o += len; } first = 0; i += len; } out[o] = 0; return out; }"
 
     fn flush_c() = "fflush(NULL)"
     fn hist_append_c(path: string, line: string) = "{ for (int t = 0; t < 5; t++) { int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600); if (fd < 0) return; flock(fd, LOCK_EX); struct stat a, b; if (fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_ino == b.st_ino) { size_t n = strlen(line); if (write(fd, line, n) != (ssize_t)n) {} close(fd); return; } close(fd); } }"
@@ -45,6 +77,7 @@ extern static [c] is
     fn pipe_c() -> int = "{ int p[2]; if (pipe(p) < 0) return -1; int a = fcntl(p[0], F_DUPFD, 10); int b = fcntl(p[1], F_DUPFD, 10); close(p[0]); close(p[1]); return (long long)a * 65536 + b; }"
     fn open_c(path: string, mode: i32) -> i32 = "open(path, mode == 0 ? O_RDONLY : (O_WRONLY | O_CREAT | (mode == 1 ? O_TRUNC : O_APPEND)), 0666)"
     fn dup_high_c(fd: i32) -> i32 = "fcntl(fd, F_DUPFD_CLOEXEC, 10)"
+    fn dup_far_c(fd: i32) -> i32 = "fcntl(fd, F_DUPFD_CLOEXEC, 200)"
     fn dup2_c(a: i32, b: i32) -> i32 = "dup2(a, b)"
     fn close_c(fd: i32) -> i32 = "close(fd)"
     fn memfile_c(body: string) -> i32 = "{ char t[] = \"/tmp/hsh.XXXXXX\"; int fd = mkstemp(t); if (fd < 0) return -1; unlink(t); size_t n = strlen(body); size_t o = 0; while (o < n) { ssize_t w = write(fd, body + o, n - o); if (w <= 0) break; o += w; } lseek(fd, 0, SEEK_SET); return fd; }"
@@ -85,6 +118,41 @@ extern static [c] is
 end
 
 pub fn flush() is flush_c() end
+pub fn quoted_value(s: string) -> string is return dq_c(s) end
+pub fn env_names() -> [string] is
+    let joined: string = env_names_c()
+    if joined == "" is
+        let none: [string] = []
+        return none
+    end
+    return joined.split(chr_c(1))
+end
+pub fn dup_far(fd: int) -> int is return dup_far_c(fd) end
+pub fn signal_number(name: string) -> int is return signum_c(name) end
+pub fn signal_text(num: int) -> string is return signame_c(num) end
+pub fn getuid() -> int is return getuid_c() end
+pub fn geteuid() -> int is return geteuid_c() end
+pub fn getppid() -> int is return getppid_c() end
+pub fn current_pid() -> int is return current_pid_c() end
+pub fn host_name() -> string is return host_name_c() end
+pub fn epoch() -> int is return epoch_c() end
+pub fn seed() -> int is return seed_c() end
+pub fn step_random(s: int) -> int is return step_random_c(s) end
+pub fn user_home(user: string) -> string is return home_of_c(user) end
+;; -2 = plik istnieje (noclobber)
+pub fn open_new(p: string) -> int is return open_new_c(p) end
+pub fn has_word(list: string, w: string) -> bool is return has_word_c(list, w) == 1 end
+pub fn is_plain(w: string) -> bool is return plain_c(w) == 1 end
+pub fn is_glob(p: string) -> bool is return is_glob_c(p) == 1 end
+pub fn has_any(s: string, set: string) -> bool is return has_any_c(s, set) == 1 end
+pub fn count_lines(s: string, from: int, to: int) -> int is return count_nl_c(s, from, to) end
+pub fn recase(s: string, upper: bool, all: bool, pat: string) -> string is
+    let mut u: int = 0
+    let mut a: int = 0
+    if upper is u = 1 end
+    if all is a = 1 end
+    return recase_c(s, u, a, pat)
+end
 pub fn fork() -> int is
     flush_c()
     return fork_c()
@@ -133,6 +201,7 @@ end
 pub fn memfile(body: string) -> int is return memfile_c(body) end
 pub fn out(s: string) is write_c(1, s) end
 pub fn err_line(s: string) is write_c(2, s + "\n") end
+pub fn err_text(s: string) is write_c(2, s) end
 pub fn read_all(fd: int) -> string is return read_all_c(fd) end
 pub fn read_byte(fd: int) -> int is return read_byte_c(fd) end
 pub fn ready(fd: int, ms: int) -> bool is return ready_c(fd, ms) == 1 end
@@ -164,7 +233,12 @@ pub fn hasenv(n: string) -> bool is return hasenv_c(n) == 1 end
 pub fn is_dir(p: string) -> bool is return isdir_c(p) == 1 end
 pub fn is_file(p: string) -> bool is return isfile_c(p) == 1 end
 pub fn is_exec(p: string) -> bool is return isexec_c(p) == 1 end
-pub fn fnmatch(pat: string, s: string) -> bool is return fnmatch_c(pat, s) == 1 end
+pub fn fnmatch(pat: string, s: string) -> bool is
+    if is_ext_c(pat) == 1 is return extmatch_c(pat, s) == 1 end
+    return fnmatch_c(pat, s) == 1
+end
+pub fn is_ext(pat: string) -> bool is return is_ext_c(pat) == 1 end
+pub fn unescape(s: string) -> string is return unescape_c(s) end
 
 pub fn glob(pat: string, mark_dirs: bool) -> [string] is
     let mut m: int = 0
