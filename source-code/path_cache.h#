@@ -1,6 +1,8 @@
-use "std -> fs"        from "fs"
-use "std -> hash"      from "hash"
-use "std -> process"   from "proc"
+using: 2027
+
+get [std::fs] from [*]
+get [std::hash] from [*]
+get [std::process as proc] from [*]
 mod util
 fn cache_ttl_secs() -> int is return 300 end
 
