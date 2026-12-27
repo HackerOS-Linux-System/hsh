@@ -1,6 +1,8 @@
-use "std -> conv"           from "conv"
-use "std -> env"            from "env"
-use "std -> process"        from "proc"
+using: 2027
+
+get [std::conv] from [*]
+get [std::env] from [*]
+get [std::process as proc] from [*]
 mod util
 mod arithmetic
 ;; ── ShellVars: variable storage + expansion ─────────────────────────────
