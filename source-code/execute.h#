@@ -1,6 +1,8 @@
-use "std -> fs"             from "fs"
-use "std -> io"             from "io"
-use "std -> process"        from "proc"
+using: 2027
+
+get [std::fs] from [*]
+get [std::io] from [*]
+get [std::process as proc] from [*]
 mod util
 mod vars
 mod security
@@ -412,21 +414,21 @@ fn builtin_cd(mut sh: Shell, arg: string) -> Shell is
     if target == "" is target = home end
     if target == "-" is
         if sh.last_dir == "" is
-            write("cd: OLDPWD not set")
+            writeln("cd: OLDPWD not set")
             return with_exit(sh, 1)
         end
         target = sh.last_dir
-        write(target)
+        writeln(target)
     end
     if target == "~" is target = home end
     if target.starts_with("~/") is target = home + target[1..target.len()] end
 
     if !fs::exists(target) is
-        write("cd: no such file or directory: " + target)
+        writeln("cd: no such file or directory: " + target)
         return with_exit(sh, 1)
     end
     if !fs::is_dir(target) is
-        write("cd: not a directory: " + target)
+        writeln("cd: not a directory: " + target)
         return with_exit(sh, 1)
     end
     fs::chdir(target)
@@ -459,7 +461,7 @@ fn print_exported(v: any) is
         let cur = i
         i = i + 1
         let k = to_string(keys[cur])
-        write("export " + k + "=" + vars::vars_get(v, k))
+        writeln("export " + k + "=" + vars::vars_get(v, k))
     end
 end
 
@@ -490,7 +492,7 @@ fn builtin_alias(mut sh: Shell, arg: string) -> Shell is
     end
     let eq = trimmed.index_of("=")
     if eq < 0 is
-        write("alias " + trimmed + "='" + vars::alias_get(sh.aliases, trimmed) + "'")
+        writeln("alias " + trimmed + "='" + vars::alias_get(sh.aliases, trimmed) + "'")
         return with_exit(sh, 0)
     end
     let name = trimmed[0..eq]
@@ -506,7 +508,7 @@ fn print_aliases(aliases: any) is
         let cur = i
         i = i + 1
         let k = to_string(keys[cur])
-        write("alias " + k + "='" + vars::alias_get(aliases, k) + "'")
+        writeln("alias " + k + "='" + vars::alias_get(aliases, k) + "'")
     end
 end
 
@@ -529,19 +531,19 @@ end
 fn builtin_which(sh: Shell, arg: string) -> Shell is
     let name = arg.trim()
     if sh.aliases.contains_key(name) is
-        write(name + ": aliased to " + vars::alias_get(sh.aliases, name))
+        writeln(name + ": aliased to " + vars::alias_get(sh.aliases, name))
         return sh
     end
     if sh.functions.contains_key(name) is
-        write(name + ": function")
+        writeln(name + ": function")
         return sh
     end
     let path = proc::which(name)
     if path == "" is
-        write(name + ": not found")
+        writeln(name + ": not found")
         return with_exit(sh, 1)
     end
-    write(path)
+    writeln(path)
     return with_exit(sh, 0)
 end
 
@@ -550,39 +552,39 @@ pub fn builtin_help_public() is
 end
 
 fn builtin_help() is
-    write("hsh (H# port) — built-in commands:")
-    write("  cd [dir|-]              zmień katalog")
-    write("  pwd                     bieżący katalog")
-    write("  exit [code]             wyjdź z powłoki")
-    write("  export NAME[=val]       eksportuj zmienną")
-    write("  unset NAME              usuń zmienną")
-    write("  readonly NAME[=val]     ustaw zmienną tylko-do-odczytu")
-    write("  alias [name[=val]]      ustaw/pokaż alias")
-    write("  unalias name            usuń alias")
-    write("  history                 pokaż historię")
-    write("  which/type name         znajdź polecenie")
-    write("  set -e|-x|-u            przełącz opcje powłoki")
-    write("  source/. file           uruchom plik skryptu")
-    write("  theme [name]            pokaż/zmień motyw")
-    write("  jobs                    lista zadań w tle")
-    write("  fg/bg/stop/kill %N      kontrola zadań (best-effort)")
-    write("  pushd/popd/dirs         stos katalogów")
-    write("  true / false / :        polecenia no-op")
-    write("  read NAME               wczytaj linię do zmiennej")
-    write("  eval STRING             wykonaj sklejoną komendę")
-    write("  help                    ten tekst")
-    write("")
-    write("Skrypty źródłowane przez source/. obsługują:")
-    write("  if/elif/else/fi, while/do/done, until/do/done,")
-    write("  for VAR in LISTA; do/done, function NAZWA " + "{{ }}, break, continue, return")
-    write("")
-    write("Wszystko inne jest uruchamiane jako polecenie zewnętrzne przez system shell.")
+    writeln("hsh (H# port) — built-in commands:")
+    writeln("  cd [dir|-]              zmień katalog")
+    writeln("  pwd                     bieżący katalog")
+    writeln("  exit [code]             wyjdź z powłoki")
+    writeln("  export NAME[=val]       eksportuj zmienną")
+    writeln("  unset NAME              usuń zmienną")
+    writeln("  readonly NAME[=val]     ustaw zmienną tylko-do-odczytu")
+    writeln("  alias [name[=val]]      ustaw/pokaż alias")
+    writeln("  unalias name            usuń alias")
+    writeln("  history                 pokaż historię")
+    writeln("  which/type name         znajdź polecenie")
+    writeln("  set -e|-x|-u            przełącz opcje powłoki")
+    writeln("  source/. file           uruchom plik skryptu")
+    writeln("  theme [name]            pokaż/zmień motyw")
+    writeln("  jobs                    lista zadań w tle")
+    writeln("  fg/bg/stop/kill %N      kontrola zadań (best-effort)")
+    writeln("  pushd/popd/dirs         stos katalogów")
+    writeln("  true / false / :        polecenia no-op")
+    writeln("  read NAME               wczytaj linię do zmiennej")
+    writeln("  eval STRING             wykonaj sklejoną komendę")
+    writeln("  help                    ten tekst")
+    writeln("")
+    writeln("Skrypty źródłowane przez source/. obsługują:")
+    writeln("  if/elif/else/fi, while/do/done, until/do/done,")
+    writeln("  for VAR in LISTA; do/done, function NAZWA " + "{{ }}, break, continue, return")
+    writeln("")
+    writeln("Wszystko inne jest uruchamiane jako polecenie zewnętrzne przez system shell.")
 end
 
 fn builtin_pushd(mut sh: Shell, arg: string) -> Shell is
     let target = arg.trim()
     if target == "" is
-        write("pushd: brak katalogu")
+        writeln("pushd: brak katalogu")
         return with_exit(sh, 1)
     end
     let cur = fs::cwd()
@@ -590,7 +592,7 @@ fn builtin_pushd(mut sh: Shell, arg: string) -> Shell is
     let mut new_stack = cur
     if stack != "" is new_stack = cur + "\n" + stack end
     if !fs::is_dir(target) is
-        write("pushd: nie znaleziono katalogu: " + target)
+        writeln("pushd: nie znaleziono katalogu: " + target)
         return with_exit(sh, 1)
     end
     fs::chdir(target)
@@ -602,7 +604,7 @@ end
 fn builtin_popd(mut sh: Shell) -> Shell is
     let stack = vars::vars_get(sh.v, "__DIRSTACK__")
     if stack == "" is
-        write("popd: stos katalogów jest pusty")
+        writeln("popd: stos katalogów jest pusty")
         return with_exit(sh, 1)
     end
     let nl = stack.index_of("\n")
@@ -630,7 +632,7 @@ fn builtin_dirs(sh: Shell) is
             line = line + " " + parts[cur]
         end
     end
-    write(line)
+    writeln(line)
 end
 
 fn builtin_jobs(sh: Shell) -> Shell is
@@ -641,22 +643,22 @@ end
 fn builtin_fg(mut sh: Shell, arg: string) -> Shell is
     let id = parse_job_id(arg)
     if id < 0 is
-        write("fg: nieprawidłowy numer zadania")
+        writeln("fg: nieprawidłowy numer zadania")
         return with_exit(sh, 1)
     end
     let pid = jobs::jobs_fg_pid(sh.jobs, id)
     if pid < 0 is
-        write("fg: brak takiego zadania")
+        writeln("fg: brak takiego zadania")
         return with_exit(sh, 1)
     end
-    write("[" + to_string(id) + "] " + to_string(pid) + " (best-effort — brak prawdziwego przekazania terminala, patrz README.md)")
+    writeln("[" + to_string(id) + "] " + to_string(pid) + " (best-effort — brak prawdziwego przekazania terminala, patrz README.md)")
     return with_exit(sh, 0)
 end
 
 fn builtin_bg(mut sh: Shell, arg: string) -> Shell is
     let id = parse_job_id(arg)
     if id < 0 is
-        write("bg: nieprawidłowy numer zadania")
+        writeln("bg: nieprawidłowy numer zadania")
         return with_exit(sh, 1)
     end
     jobs::jobs_bg(sh.jobs, id)
@@ -666,7 +668,7 @@ end
 fn builtin_stop(mut sh: Shell, arg: string) -> Shell is
     let id = parse_job_id(arg)
     if id < 0 is
-        write("stop: nieprawidłowy numer zadania")
+        writeln("stop: nieprawidłowy numer zadania")
         return with_exit(sh, 1)
     end
     jobs::jobs_stop(sh.jobs, id)
@@ -678,7 +680,7 @@ fn builtin_kill(mut sh: Shell, arg: string) -> Shell is
     if trimmed.starts_with("%") is
         let id = parse_job_id(trimmed)
         if id < 0 is
-            write("kill: nieprawidłowy numer zadania")
+            writeln("kill: nieprawidłowy numer zadania")
             return with_exit(sh, 1)
         end
         jobs::jobs_send_signal(sh.jobs, id, "TERM")
@@ -703,8 +705,8 @@ end
 fn builtin_theme(mut sh: Shell, arg: string) -> Shell is
     let trimmed = arg.trim()
     if trimmed == "" is
-        write("aktualny motyw: " + sh.theme_name)
-        write("dostępne: " + theme::theme_names().join(", "))
+        writeln("aktualny motyw: " + sh.theme_name)
+        writeln("dostępne: " + theme::theme_names().join(", "))
         return with_exit(sh, 0)
     end
     sh.theme_name = trimmed
@@ -715,15 +717,15 @@ fn builtin_hsh_audit(sh: Shell, arg: string) -> Shell is
     let home = util::getenv_safe("HOME")
     let result = security::verify_audit_log(home)
     if result.ok is
-        write("dziennik audytu: OK (" + to_string(result.count) + " wpisów, łańcuch nienaruszony)")
+        writeln("dziennik audytu: OK (" + to_string(result.count) + " wpisów, łańcuch nienaruszony)")
         return sh
     end
-    write("dziennik audytu: USZKODZONY od linii " + to_string(result.broken_at))
+    writeln("dziennik audytu: USZKODZONY od linii " + to_string(result.broken_at))
     return with_exit(sh, 1)
 end
 
 fn builtin_hsh_version() is
-    write("hsh (H# port) 0.1.0")
+    writeln("hsh (H# port) 0.1.0")
 end
 
 ;; ── statement executor (script control flow) ────────────────────────────
@@ -930,7 +932,7 @@ pub fn dispatch_line(mut sh: Shell, hist: any, line: string) -> Shell is
 
     if cmd == "cd" is return builtin_cd(sh, arg) end
     if cmd == "pwd" is
-        write(fs::cwd())
+        writeln(fs::cwd())
         return with_exit(sh, 0)
     end
     if cmd == "exit" is
@@ -999,21 +1001,21 @@ fn dispatch_external(mut sh: Shell, trimmed: string, cmd: string, arg: string) -
     if sh.restricted is
         let violation = security::restricted_violation(trimmed)
         if violation != "" is
-            write("hsh: zablokowane w trybie restricted: " + violation)
+            writeln("hsh: zablokowane w trybie restricted: " + violation)
             return with_exit(sh, 1)
         end
     end
 
     let denied_hit = security::is_denied_command(trimmed, sh.denied_commands)
     if denied_hit != "" is
-        write("hsh: polecenie zablokowane w konfiguracji: " + denied_hit)
+        writeln("hsh: polecenie zablokowane w konfiguracji: " + denied_hit)
         return with_exit(sh, 1)
     end
 
     if sh.confirm_dangerous is
         let ok = security::confirm_dangerous(trimmed)
         if !ok is
-            write("przerwano")
+            writeln("przerwano")
             return with_exit(sh, 1)
         end
     end
@@ -1025,7 +1027,7 @@ end
 
 pub fn run_script_file(mut sh: Shell, hist: any, path: string) -> Shell is
     if !fs::exists(path) is
-        write("hsh: " + path + ": nie znaleziono pliku")
+        writeln("hsh: " + path + ": nie znaleziono pliku")
         return with_exit(sh, 1)
     end
     let lines = fs::read_lines(path)
