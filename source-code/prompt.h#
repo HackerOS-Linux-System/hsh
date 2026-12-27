@@ -76,13 +76,13 @@ pub fn build_prompt(cwd: string, home: string, last_exit_code: int,
     ;; ── exit code segment ────────────────────────────────────────────
     let mut exit_seg = ""
     if last_exit_code != 0 is
-        exit_seg = "  " + theme.error_color + "\xe2\x9c\x97 [" + to_string(last_exit_code) + "]" + rst + "  "
+        exit_seg = "  " + theme.error_color + "✗ [" + to_string(last_exit_code) + "]" + rst + "  "
     end
 
     ;; ── root segment ─────────────────────────────────────────────────
     let mut root_seg = ""
     if is_root() is
-        root_seg = "  " + theme.error_color + "\xe2\x9a\xa1" + rst + "  "
+        root_seg = "  " + theme.error_color + "⚡" + rst + "  "
     end
 
     ;; ── depth segment ────────────────────────────────────────────────
