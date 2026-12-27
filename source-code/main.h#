@@ -8,6 +8,7 @@ mod sys
 mod state
 mod parse
 mod run
+mod check
 mod builtins
 mod complete
 mod config
@@ -15,6 +16,7 @@ mod history
 mod security
 mod theme
 mod git_info
+get [std::recover] from [*]
 mod prompt
 
 fn read_file(path: string) -> (string, bool) is
@@ -26,8 +28,34 @@ fn read_file(path: string) -> (string, bool) is
 end
 
 ;; wykonuje tekst i kończy proces z kodem ostatniego polecenia
-fn run_and_exit(sh: &mut state::Shell, text: string) is
-    run::run_source(sh, text)
+;; awaria promptu albo uzupełniania nie może zakończyć sesji
+struct Safe is
+    pub text: string
+    pub done: complete::Result
+end
+
+fn safe_prompt(sh: &mut state::Shell, duration: int, info: git_info::GitInfo) -> string is
+    let mut hold: Safe = Safe { text: "$ ", done: no_completion() }
+    let e = recover::run(|| is
+        hold.text = prompt_text(sh, duration, info)
+    end)
+    if to_string(e) != "" is sys::err_line("hsh: błąd promptu: " + to_string(e)) end
+    return hold.text
+end
+
+fn no_completion() -> complete::Result is
+    let items: [string] = []
+    let descs: [string] = []
+    return complete::Result { start: 0, items: items, descs: descs }
+end
+
+fn run_and_exit(sh: &mut state::Shell, name: string, text: string, check_only: bool) is
+    if check_only is
+        let a: check::Analysis = check::analyze(name, text, true)
+        if a.ok is sys::exit_now(0) end
+        sys::exit_now(2)
+    end
+    run::run_script(sh, name, text)
     run::finish_shell(sh)
     sys::exit_now(sh.status)
 end
@@ -65,6 +93,7 @@ fn interactive(sh: &mut state::Shell) is
         sys::setpgid(0, 0)
         sys::give_terminal(sys::getpgrp())
         sh.tty = sys::tty_save()
+        run::motd(sh)
     end
 
     sh.history_path = home + "/.hsh_history"
@@ -80,6 +109,7 @@ fn interactive(sh: &mut state::Shell) is
         h += 1
     end
     sh.edit_vi = cfg.edit_vi
+    let mut painted: string = sh.theme_name
     let th: theme::Theme = theme::theme_by_name(sh.theme_name)
     ed.colors.cmd_ok = th.cmd_ok_color
     ed.colors.cmd_err = th.cmd_err_color
@@ -110,9 +140,20 @@ fn interactive(sh: &mut state::Shell) is
         let mut ptext: string = "> "
         if pending == "" && tty is
             git_info::refresh(&mut git, 120)
-            ptext = prompt_text(sh, duration, git_info::current(&mut git))
+            ptext = safe_prompt(sh, duration, git_info::current(&mut git))
         end
         ed.vi = sh.edit_vi
+        if painted != sh.theme_name is
+            painted = sh.theme_name
+            let now: theme::Theme = theme::theme_by_name(painted)
+            ed.colors.cmd_ok = now.cmd_ok_color
+            ed.colors.cmd_err = now.cmd_err_color
+            ed.colors.flag = now.flag_color
+            ed.colors.str = now.string_color
+            ed.colors.var = now.var_color
+            ed.colors.op = now.op_color
+            ed.colors.hint = now.hint_color
+        end
         ed.watch_fd = -1
         if pending == "" && tty is ed.watch_fd = git.fd end
         hp::begin(&mut ed, ptext)
@@ -123,13 +164,21 @@ fn interactive(sh: &mut state::Shell) is
                 ;; git skończył po narysowaniu promptu: odśwież w miejscu
                 if git_info::pump(&mut git) is
                     ed.watch_fd = -1
-                    hp::set_prompt(&mut ed, prompt_text(sh, duration, git_info::current(&mut git)))
+                    hp::set_prompt(&mut ed, safe_prompt(sh, duration, git_info::current(&mut git)))
                 end
                 continue
             end
             if ev != "tab" is break end
-            let c: complete::Result = complete::complete(sh, ed.buf[0..ed.cur], ed.commands)
-            hp::complete_described(&mut ed, c.start, c.items, c.descs)
+            let mut hold: Safe = Safe { text: "", done: no_completion() }
+            let line: string = ed.buf[0..ed.cur]
+            let words: [string] = ed.commands
+            let e = recover::run(|| is
+                hold.done = complete::complete(sh, line, words)
+            end)
+            if to_string(e) == "" is
+                let c: complete::Result = hold.done
+                hp::complete_described(&mut ed, c.start, c.items, c.descs)
+            end
         end
         sys::take_signal(2)
 
@@ -140,7 +189,7 @@ fn interactive(sh: &mut state::Shell) is
         end
         if ev == "eof" is
             if pending != "" is
-                sys::err_line("hsh: błąd składni: nieoczekiwany koniec wejścia")
+                check::report("hsh", pending, run::parse_safe(pending))
                 pending = ""
                 sh.status = 2
                 continue
@@ -162,7 +211,7 @@ fn interactive(sh: &mut state::Shell) is
             text = expanded
             sys::out(text + "\n")
         end
-        let p: parse::Parsed = parse::parse(text)
+        let p: parse::Parsed = run::parse_safe(text)
         if p.incomplete is
             pending = text
             continue
@@ -175,7 +224,7 @@ fn interactive(sh: &mut state::Shell) is
         security::audit_log(text.trim(), home, __builtin_time_now_unix())
 
         if p.err != "" is
-            sys::err_line("hsh: " + p.err)
+            check::report("hsh", text, p)
             sh.status = 2
             continue
         end
@@ -190,7 +239,7 @@ fn interactive(sh: &mut state::Shell) is
             sh.approved = true
         end
         let t0: int = sys::now_ms()
-        run::run_node(sh, p.root)
+        run::run_guarded(sh, p.root)
         duration = sys::now_ms() - t0
         if duration < 1000 is duration = -1 end
     end
@@ -231,17 +280,20 @@ fn main() is
     let mut at: int = 1
     let mut command: string = ""
     let mut has_command: bool = false
+    let mut check_only: bool = false
     while at < argv.len() is
         let a: string = argv[at]
         if a == "--version" is
-            writeln("hsh 0.8.0 (H# edition 2027)")
+            writeln("hsh v0.6 (H# edition 2027)")
             return
         elsif a == "--help" is
-            writeln("użycie: hsh [-e] [-u] [-x] [--restricted] [-c 'polecenie' [nazwa args...]] [skrypt [args...]]")
+            writeln("użycie: hsh [-n|--check] [-e] [-u] [-x] [--restricted] [-c 'polecenie' [nazwa args...]] [skrypt [args...]]")
             return
         elsif a == "--restricted" is
             sh.restricted = true
             sh.ro.push("PATH")
+        elsif a == "-n" || a == "--check" is
+            check_only = true
         elsif a == "-e" is
             sh.errexit = true
         elsif a == "-u" is
@@ -274,7 +326,7 @@ fn main() is
             sh.arg0 = rest[0]
             sh.args = rest[1..rest.len()]
         end
-        run_and_exit(&mut sh, command)
+        run_and_exit(&mut sh, "-c", command, check_only)
     end
     if rest.len() > 0 is
         let (text, ok) = read_file(rest[0])
@@ -284,10 +336,10 @@ fn main() is
         end
         sh.arg0 = rest[0]
         sh.args = rest[1..rest.len()]
-        run_and_exit(&mut sh, text)
+        run_and_exit(&mut sh, rest[0], text, check_only)
     end
-    if !sys::isatty(0) is
-        run_and_exit(&mut sh, sys::read_all(0))
+    if check_only || !sys::isatty(0) is
+        run_and_exit(&mut sh, "stdin", sys::read_all(0), check_only)
     end
     interactive(&mut sh)
 end
