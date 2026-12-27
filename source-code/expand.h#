@@ -6,6 +6,7 @@ mod state
 mod lex
 mod arith
 mod run
+mod textcmds
 
 struct Acc is
     fields: [string]
@@ -15,16 +16,20 @@ struct Acc is
     wild: bool
     split: bool       ;; false: bez dzielenia na pola i bez globów
     re: bool          ;; cytowane znaki uciekamy jak w ERE (`=~`)
+    noglob: bool
+    nullglob: bool
+    failglob: bool
+    missed: string    ;; wzorzec bez dopasowania przy `failglob`
 end
 
 fn new_acc(split: bool) -> Acc is
     let f: [string] = []
-    return Acc { fields: f, cur: "", pat: "", active: false, wild: false, split: split, re: false }
+    return Acc { fields: f, cur: "", pat: "", active: false, wild: false, split: split, re: false, noglob: false, nullglob: false, failglob: false, missed: "" }
 end
 
 fn escape_pat(s: string) -> string is
-    if !s.contains("*") && !s.contains("?") && !s.contains("[") && !s.contains("\\") is return s end
-    return s.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[")
+    if !sys::has_any(s, "*?[\\()|") is return s end
+    return s.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[").replace("(", "\\(").replace(")", "\\)").replace("|", "\\|")
 end
 
 fn escape_re(s: string) -> string is
@@ -49,22 +54,71 @@ fn literal(a: &mut Acc, c: string) is
     a.cur = a.cur + c
     a.pat = a.pat + c
     a.active = true
-    if c == "*" || c == "?" || c == "[" is a.wild = true end
+    if c == "*" || c == "?" || c == "[" || c == "(" is a.wild = true end
+end
+
+;; globy z extglob: libc listuje katalog, dopasowujemy sami, segment po segmencie
+fn ext_glob(pat: string) -> [string] is
+    let parts: [string] = pat.split("/")
+    let mut found: [string] = [""]
+    let mut k: int = 0
+    while k < parts.len() is
+        let seg: string = parts[k]
+        let last: bool = k + 1 == parts.len()
+        let mut next: [string] = []
+        let mut i: int = 0
+        while i < found.len() is
+            let base: string = found[i]
+            i += 1
+            if !sys::is_glob(seg) is
+                let path: string = base + sys::unescape(seg)
+                if !last is next.push(path + "/")
+                elsif seg == "" || sys::test_file("e", path) is next.push(path) end
+                continue
+            end
+            let lead: string = escape_pat(base)
+            let mut names: [string] = sys::glob(lead + "*", false)
+            if seg.starts_with(".") is
+                let hidden: [string] = sys::glob(lead + ".*", false)
+                let mut h: int = 0
+                while h < hidden.len() is
+                    names.push(hidden[h])
+                    h += 1
+                end
+            end
+            let mut j: int = 0
+            while j < names.len() is
+                let full: string = names[j]
+                j += 1
+                let name: string = full[base.len()..full.len()]
+                if name == "." || name == ".." || !sys::fnmatch(seg, name) is continue end
+                if last is next.push(full)
+                elsif sys::is_dir(full) is next.push(full + "/") end
+            end
+        end
+        found = next
+        k += 1
+    end
+    return found
 end
 
 fn finish(a: &mut Acc) is
     if a.active is
         let mut matched: bool = false
-        if a.wild && a.split is
-            let m: [string] = sys::glob(a.pat, false)
+        let mut drop: bool = false
+        if a.wild && a.split && !a.noglob && sys::is_glob(a.pat) is
+            let mut m: [string] = []
+            if sys::is_ext(a.pat) is m = ext_glob(a.pat) else is m = sys::glob(a.pat, false) end
             let mut i: int = 0
             while i < m.len() is
                 a.fields.push(m[i])
                 matched = true
                 i += 1
             end
+            if !matched && a.failglob is a.missed = a.cur end
+            if !matched && a.nullglob is drop = true end
         end
-        if !matched is a.fields.push(a.cur) end
+        if !matched && !drop is a.fields.push(a.cur) end
     end
     a.cur = ""
     a.pat = ""
@@ -83,6 +137,15 @@ fn unquoted(sh: &mut state::Shell, a: &mut Acc, s: string) is
     end
     let mut ifs: string = " \t\n"
     if state::has_var(sh, "IFS") is ifs = state::get(sh, "IFS") end
+    ;; bez znaków z IFS i bez globów nie trzeba iść znak po znaku
+    if !sys::has_any(s, ifs) && !sys::has_any(s, "*?[(") is
+        if s != "" is
+            a.cur = a.cur + s
+            a.pat = a.pat + s
+            a.active = true
+        end
+        return
+    end
     let mut i: int = 0
     while i < s.len() is
         let c: string = s[i..i + 1]
@@ -92,9 +155,21 @@ fn unquoted(sh: &mut state::Shell, a: &mut Acc, s: string) is
 end
 
 fn home_of(sh: &mut state::Shell, w: string, a: &mut Acc) -> int is
-    if w == "~" || w.starts_with("~/") is
+    if !w.starts_with("~") is return 0 end
+    let slash: int = w.index_of("/")
+    let mut end_at: int = w.len()
+    if slash >= 0 is end_at = slash end
+    if end_at == 1 is
         quoted(a, state::get(sh, "HOME"))
         return 1
+    end
+    let user: string = w[1..end_at]
+    if !sys::has_any(user, "'\"\\$`") is
+        let dir: string = sys::user_home(user)
+        if dir != "" is
+            quoted(a, dir)
+            return end_at
+        end
     end
     return 0
 end
@@ -125,7 +200,7 @@ fn param(sh: &mut state::Shell, name: string) -> (string, bool) is
 end
 
 fn unbound(sh: &mut state::Shell, name: string) is
-    sys::err_line("hsh: " + name + ": niezdefiniowana zmienna")
+    state::report(sh, name + ": niezdefiniowana zmienna")
     sh.status = 1
     sh.abort = true
     if !sh.interactive is sh.running = false end
@@ -172,7 +247,7 @@ end
 fn number(sh: &mut state::Shell, expr: string) -> int is
     let (v, err) = arith::eval(sh, single(sh, expr))
     if err != "" is
-        sys::err_line("hsh: " + err)
+        state::report(sh, err)
         sh.status = 1
         sh.abort = true
     end
@@ -221,7 +296,7 @@ pub fn list_ref(sh: &mut state::Shell, body: string) -> (bool, [string], bool) i
         rest = rest[close + 1..rest.len()]
     end
     if rest == "" is return (true, items, star) end
-    if rest.starts_with("/") || rest.starts_with("#") || rest.starts_with("%") is
+    if rest.starts_with("/") || rest.starts_with("#") || rest.starts_with("%") || rest.starts_with("^") || rest.starts_with(",") is
         ;; operator stosowany do każdego elementu
         let op: string = rest[0..1]
         let mut arg: string = rest[1..rest.len()]
@@ -230,7 +305,8 @@ pub fn list_ref(sh: &mut state::Shell, body: string) -> (bool, [string], bool) i
         let mut mapped: [string] = []
         let mut k: int = 0
         while k < items.len() is
-            if op == "/" is mapped.push(replace_match(sh, items[k], arg))
+            if op == "^" || op == "," is mapped.push(change_case(sh, items[k], rest))
+            elsif op == "/" is mapped.push(replace_match(sh, items[k], arg))
             else is mapped.push(trim_match(items[k], pattern(sh, arg), op == "#", longest)) end
             k += 1
         end
@@ -287,7 +363,7 @@ fn replace_match(sh: &mut state::Shell, v: string, spec: string) -> string is
     let mut rep: string = ""
     if cut < s.len() is rep = single(sh, s[cut + 1..s.len()]) end
     if pat == "" && mode != "#" && mode != "%" is return v end
-    let wild: bool = pat.contains("*") || pat.contains("?") || pat.contains("[") || pat.contains("\\")
+    let wild: bool = pat.contains("*") || pat.contains("?") || pat.contains("[") || pat.contains("\\") || pat.contains("(")
     let n: int = v.len()
     if mode == "#" is
         let mut len: int = n
@@ -344,6 +420,17 @@ fn chars(v: string) -> [string] is
     return out
 end
 
+;; `^`, `^^`, `,`, `,,` z opcjonalnym wzorcem znaku
+fn change_case(sh: &mut state::Shell, v: string, rest: string) -> string is
+    let op: string = rest[0..1]
+    let mut p: string = rest[1..rest.len()]
+    let all: bool = p.starts_with(op)
+    if all is p = p[1..p.len()] end
+    let mut pat: string = ""
+    if p != "" is pat = pattern(sh, p) end
+    return sys::recase(v, op == "^", all, pat)
+end
+
 ;; zawartość `${...}`
 fn braced(sh: &mut state::Shell, body: string) -> (string, bool) is
     let (is_list, items, _star) = list_ref(sh, body)
@@ -354,6 +441,22 @@ fn braced(sh: &mut state::Shell, body: string) -> (string, bool) is
         if l is return (to_string(it.len()), true) end
         let (v, _set) = braced(sh, inner)
         return (to_string(chars(v).len()), true)
+    end
+    ;; `${!ref}`: nazwa (z ewentualnymi operatorami) bierze się z wartości `ref`
+    if body.len() > 1 && body.starts_with("!") is
+        let inner: string = body[1..body.len()]
+        let mut len: int = name_len(inner)
+        if len == 0 && state::is_number(inner[0..1]) is len = 1 end
+        if len > 0 is
+            let (target, _was) = param(sh, inner[0..len])
+            if target == "" || target.starts_with("!") is
+                state::report(sh, body + ": niepoprawne pośrednie odwołanie")
+                sh.status = 1
+                sh.abort = true
+                return ("", true)
+            end
+            return braced(sh, target + inner[len..inner.len()])
+        end
     end
     let mut e: int = 0
     if body.len() > 0 && !state::is_name("_" + body[0..1]) is
@@ -418,7 +521,7 @@ fn braced(sh: &mut state::Shell, body: string) -> (string, bool) is
         if missing is
             let mut msg: string = single(sh, rest[1..rest.len()])
             if msg == "" is msg = "brak wartości" end
-            sys::err_line("hsh: " + name + ": " + msg)
+            state::report(sh, name + ": " + msg)
             sh.status = 1
             sh.abort = true
             if !sh.interactive is sh.running = false end
@@ -426,6 +529,7 @@ fn braced(sh: &mut state::Shell, body: string) -> (string, bool) is
         return (v, true)
     end
     if op == "/" is return (replace_match(sh, v, rest[1..rest.len()]), true) end
+    if op == "^" || op == "," is return (change_case(sh, v, rest), true) end
     if op == "#" || op == "%" is
         let mut longest: bool = false
         let mut p: string = rest[1..rest.len()]
@@ -435,7 +539,7 @@ fn braced(sh: &mut state::Shell, body: string) -> (string, bool) is
         end
         return (trim_match(v, pattern(sh, p), op == "#", longest), true)
     end
-    sys::err_line("hsh: nieobsługiwane rozwinięcie: " + body)
+    state::report(sh, "nieobsługiwane rozwinięcie: " + body)
     sh.status = 1
     return ("", true)
 end
@@ -457,7 +561,7 @@ fn dollar(sh: &mut state::Shell, w: string, i: int) -> (int, string, bool) is
             let inner: string = single(sh, w[i + 3..e - 2])
             let (v, err) = arith::eval(sh, inner)
             if err != "" is
-                sys::err_line("hsh: " + err)
+                state::report(sh, err)
                 sh.status = 1
                 sh.abort = true
                 return (e, "", true)
@@ -575,6 +679,14 @@ fn walk(sh: &mut state::Shell, a: &mut Acc, w: string) is
                 double_quoted(sh, a, inner, false)
                 i = e
             end
+        elsif c == "$" && i + 1 < n && w[i + 1..i + 2] == "'" && lex::skip_quoted(w, i + 1) > 0 is
+            let e: int = lex::skip_quoted(w, i + 1)
+            quoted(a, textcmds::ansi(w[i + 2..e - 1]))
+            i = e
+        elsif (c == "<" || c == ">") && lex::procsub_at(w, i) && lex::skip_group(w, i + 1) > 0 is
+            let e: int = lex::skip_group(w, i + 1)
+            quoted(a, run::procsub(sh, w[i + 2..e - 1], c == ">"))
+            i = e
         elsif c == "$" || c == "`" is
             let (e, v, was) = dollar(sh, w, i)
             if was is unquoted(sh, a, v) else is literal(a, v) end
@@ -602,6 +714,8 @@ fn braces(w: string, out: &mut [string]) is
             let k: int = lex::skip_group(w, i + 1)
             if k < 0 is break end
             i = k
+        elsif lex::procsub_at(w, i) && lex::skip_group(w, i + 1) > 0 is
+            i = lex::skip_group(w, i + 1)
         elsif c == sys::chr(123) is
             let k: int = lex::skip_group(w, i)
             if k > 0 is
@@ -704,9 +818,14 @@ end
 ;; słowo -> zero lub więcej argumentów
 pub fn words(sh: &mut state::Shell, list: [string]) -> [string] is
     let mut a: Acc = new_acc(true)
+    a.noglob = sh.noglob
+    a.nullglob = sh.nullglob
+    a.failglob = sh.failglob
     let mut i: int = 0
     while i < list.len() is
-        if list[i].contains(sys::chr(123)) is
+        if sys::is_plain(list[i]) is
+            if list[i] != "" is a.fields.push(list[i]) end
+        elsif list[i].contains(sys::chr(123)) is
             let mut many: [string] = []
             braces(list[i], &mut many)
             let mut k: int = 0
@@ -721,23 +840,31 @@ pub fn words(sh: &mut state::Shell, list: [string]) -> [string] is
         end
         i += 1
     end
+    if a.missed != "" is
+        state::report(sh, "brak dopasowania: " + a.missed)
+        sh.status = 1
+        sh.abort = true
+    end
     return a.fields
 end
 
 ;; słowo -> dokładnie jeden napis (przypisania, cele przekierowań, `case`)
 pub fn single(sh: &mut state::Shell, w: string) -> string is
+    if sys::is_plain(w) is return w end
     let mut a: Acc = new_acc(false)
     walk(sh, &mut a, w)
     return a.cur
 end
 
 pub fn pattern(sh: &mut state::Shell, w: string) -> string is
+    if sys::is_plain(w) is return w end
     let mut a: Acc = new_acc(false)
     walk(sh, &mut a, w)
     return a.pat
 end
 
 pub fn regex_pattern(sh: &mut state::Shell, w: string) -> string is
+    if sys::is_plain(w) is return w end
     let mut a: Acc = new_acc(false)
     a.re = true
     walk(sh, &mut a, w)
@@ -745,6 +872,7 @@ pub fn regex_pattern(sh: &mut state::Shell, w: string) -> string is
 end
 
 pub fn heredoc(sh: &mut state::Shell, body: string) -> string is
+    if !sys::has_any(body, "$`\\") is return body end
     let mut a: Acc = new_acc(false)
     double_quoted(sh, &mut a, body, true)
     return a.cur
