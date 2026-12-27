@@ -3,6 +3,7 @@ using: 2027
 
 mod sys
 mod parse
+mod diag
 
 pub struct Job is
     pub id: int
@@ -69,6 +70,28 @@ pub struct Shell is
     pub theme_name: string
     pub history_path: string
     pub last_dir: string
+    pub noclobber: bool
+    pub noglob: bool
+    pub nullglob: bool
+    pub failglob: bool
+    pub errtrace: bool        ;; `set -E`: trap ERR działa też w funkcjach
+    pub allexport: bool
+    pub in_err_trap: bool
+    pub line: int             ;; $LINENO
+    pub line_base: int        ;; przesunięcie dla `eval` i `$(...)`
+    pub rand: int             ;; stan $RANDOM
+    pub rand_pid: int
+    pub sec_base: int         ;; chwila startu dla $SECONDS
+    pub ps_single: int        ;; PIPESTATUS pojedynczego polecenia
+    pub ps_list: [int]        ;; PIPESTATUS potoku
+    pub ps_piped: bool
+    pub ps_dirty: bool        ;; tablica PIPESTATUS wymaga odświeżenia
+    pub psub_fds: [int]       ;; otwarte `<(...)` / `>(...)`
+    pub zombies: [int]
+    pub src_id: int           ;; 0 = linia interaktywna, k = skrypt k-1 z list poniżej
+    pub src_names: [string]
+    pub src_texts: [string]
+    pub diag_seen: [string]   ;; pełny raport tylko raz na linię (ważne w pętlach)
 end
 
 pub fn empty() -> [string] is
@@ -81,7 +104,7 @@ pub fn new_shell() -> Shell is
     let ar: [ShArr] = []
     let lar: [ShArr] = []
     let j: [Job] = []
-    return Shell {
+    let mut sh: Shell = Shell {
         arrays: ar, optpos: 0, optind_seen: 0, larrays: lar, edit_vi: false,
         vnames: empty(), vvals: empty(), ro: empty(), anames: empty(), avals: empty(), alias_busy: empty(),
         funcs: f, traps: empty(), trapcmds: empty(), args: empty(), arg0: "hsh", jobs: j, dirstack: empty(), lnames: empty(), lvals: empty(), lhad: empty(),
@@ -91,7 +114,123 @@ pub fn new_shell() -> Shell is
         brk: 0, cont: 0, ret: false, loops: 0, calls: 0, cond: 0, tty: 0,
         restricted: false, confirm_dangerous: true, approved: false, denied: empty(),
         theme_name: "hacker", history_path: "", last_dir: "",
+        noclobber: false, noglob: false, nullglob: false, failglob: false, errtrace: false,
+        allexport: false, in_err_trap: false, line: 1, line_base: 0, rand: 0, rand_pid: 0,
+        sec_base: sys::epoch(), ps_single: 0, ps_list: no_ints(), ps_piped: false, ps_dirty: true,
+        psub_fds: no_ints(), zombies: no_ints(),
+        src_id: 0, src_names: empty(), src_texts: empty(), diag_seen: empty(),
     }
+    startup_vars(&mut sh)
+    return sh
+end
+
+;; ustawia bieżący skrypt; zwraca poprzedni numer do przywrócenia
+pub fn enter_source(sh: &mut Shell, name: string, text: string) -> int is
+    let old: int = sh.src_id
+    let mut i: int = 0
+    while i < sh.src_names.len() is
+        if sh.src_names[i] == name && sh.src_texts[i] == text is
+            sh.src_id = i + 1
+            return old
+        end
+        i += 1
+    end
+    sh.src_names.push(name)
+    sh.src_texts.push(text)
+    sh.src_id = sh.src_names.len()
+    return old
+end
+
+;; błąd wykonania (komunikat bez przedrostka `hsh: `)
+pub fn report(sh: &mut Shell, msg: string) is
+    if sh.src_id == 0 is
+        sys::err_line("hsh: " + msg)
+        return
+    end
+    let name: string = sh.src_names[sh.src_id - 1]
+    let at: string = name + ":" + to_string(sh.line)
+    let key: string = to_string(sh.src_id) + ":" + to_string(sh.line)
+    let mut i: int = 0
+    while i < sh.diag_seen.len() is
+        if sh.diag_seen[i] == key is
+            sys::err_line("hsh: " + at + ": " + msg)
+            return
+        end
+        i += 1
+    end
+    sh.diag_seen.push(key)
+    diag::runtime(name, sh.src_texts[sh.src_id - 1], sh.line, msg)
+end
+
+pub fn no_ints() -> [int] is
+    let a: [int] = []
+    return a
+end
+
+fn startup_vars(sh: &mut Shell) is
+    let names: [string] = ["UID", "EUID", "PPID"]
+    let values: [int] = [sys::getuid(), sys::geteuid(), sys::getppid()]
+    let mut i: int = 0
+    while i < 3 is
+        sh.vnames.push(names[i])
+        sh.vvals.push(to_string(values[i]))
+        sh.ro.push(names[i])
+        i += 1
+    end
+    if !sys::hasenv("HOSTNAME") is
+        sh.vnames.push("HOSTNAME")
+        sh.vvals.push(sys::host_name())
+    end
+end
+
+fn is_dynamic(n: string) -> bool is
+    return n == "RANDOM" || n == "SECONDS" || n == "EPOCHSECONDS" || n == "LINENO"
+end
+
+fn next_random(sh: &mut Shell) -> int is
+    let me: int = sys::current_pid()
+    if me != sh.rand_pid is
+        ;; każda podpowłoka dostaje własny ciąg
+        sh.rand_pid = me
+        sh.rand = sys::seed()
+    end
+    sh.rand = sys::step_random(sh.rand)
+    return (sh.rand / 65536) % 32768
+end
+
+fn dynamic(sh: &mut Shell, n: string) -> string is
+    if n == "RANDOM" is return to_string(next_random(sh)) end
+    if n == "SECONDS" is return to_string(sys::epoch() - sh.sec_base) end
+    if n == "EPOCHSECONDS" is return to_string(sys::epoch()) end
+    return to_string(sh.line)
+end
+
+;; PIPESTATUS powstaje dopiero, gdy ktoś po nią sięga
+fn sync_pipestatus(sh: &mut Shell) is
+    sh.ps_dirty = false
+    let keys: [string] = []
+    let vals: [string] = []
+    let mut a: ShArr = ShArr { name: "PIPESTATUS", assoc: false, keys: keys, vals: vals }
+    if sh.ps_piped is
+        let mut i: int = 0
+        while i < sh.ps_list.len() is
+            a.keys.push(to_string(i))
+            a.vals.push(to_string(sh.ps_list[i]))
+            i += 1
+        end
+    else is
+        a.keys.push("0")
+        a.vals.push(to_string(sh.ps_single))
+    end
+    let mut at: int = 0
+    while at < sh.arrays.len() is
+        if sh.arrays[at].name == "PIPESTATUS" is
+            sh.arrays[at] = a
+            return
+        end
+        at += 1
+    end
+    sh.arrays.push(a)
 end
 
 pub fn find(list: [string], name: string) -> int is
@@ -140,6 +279,7 @@ pub fn is_number(s: string) -> bool is
 end
 
 pub fn find_array(sh: &mut Shell, n: string) -> int is
+    if sh.ps_dirty && n == "PIPESTATUS" is sync_pipestatus(sh) end
     let mut i: int = 0
     while i < sh.arrays.len() is
         if sh.arrays[i].name == n is return i end
@@ -151,7 +291,7 @@ end
 ;; usuwa i tworzy pustą tablicę; false = tylko do odczytu
 pub fn new_array(sh: &mut Shell, n: string, assoc: bool) -> bool is
     if find(sh.ro, n) >= 0 is
-        sys::err_line("hsh: " + n + ": zmienna tylko do odczytu")
+        report(sh, n + ": zmienna tylko do odczytu")
         sh.status = 1
         return false
     end
@@ -194,7 +334,7 @@ end
 
 pub fn set_elem(sh: &mut Shell, n: string, key: string, v: string) -> bool is
     if find(sh.ro, n) >= 0 is
-        sys::err_line("hsh: " + n + ": zmienna tylko do odczytu")
+        report(sh, n + ": zmienna tylko do odczytu")
         sh.status = 1
         return false
     end
@@ -212,7 +352,7 @@ pub fn set_elem(sh: &mut Shell, n: string, key: string, v: string) -> bool is
         let mut top: int = 0
         if a.keys.len() > 0 is top = a.keys[a.keys.len() - 1].parse_int() + 1 end
         if top + key.parse_int() < 0 is
-            sys::err_line("hsh: " + n + ": zły indeks tablicy")
+            report(sh, n + ": zły indeks tablicy")
             sh.status = 1
             return false
         end
@@ -265,7 +405,7 @@ fn drop_array(sh: &mut Shell, at: int) is
 end
 
 pub fn has_var(sh: &mut Shell, n: string) -> bool is
-    return find(sh.vnames, n) >= 0 || sys::hasenv(n) || find_array(sh, n) >= 0
+    return find(sh.vnames, n) >= 0 || sys::hasenv(n) || find_array(sh, n) >= 0 || is_dynamic(n)
 end
 
 pub fn get(sh: &mut Shell, n: string) -> string is
@@ -275,16 +415,37 @@ pub fn get(sh: &mut Shell, n: string) -> string is
         let (v, _ok) = elem(sh, n, "0")
         return v
     end
+    if is_dynamic(n) is return dynamic(sh, n) end
     return sys::getenv(n)
 end
 
 pub fn set(sh: &mut Shell, n: string, v: string) -> bool is
     if find(sh.ro, n) >= 0 is
-        sys::err_line("hsh: " + n + ": zmienna tylko do odczytu")
+        report(sh, n + ": zmienna tylko do odczytu")
         sh.status = 1
         return false
     end
+    if n == "RANDOM" is
+        sh.rand_pid = sys::current_pid()
+        sh.rand = 0
+        if is_number(v) is sh.rand = v.parse_int() end
+        return true
+    end
+    if n == "SECONDS" is
+        sh.sec_base = sys::epoch()
+        if is_number(v) is sh.sec_base = sh.sec_base - v.parse_int() end
+        return true
+    end
     if find_array(sh, n) >= 0 is return set_elem(sh, n, "0", v) end
+    if sh.allexport is
+        let at: int = find(sh.vnames, n)
+        if at >= 0 is
+            sh.vnames = without(sh.vnames, at)
+            sh.vvals = without(sh.vvals, at)
+        end
+        sys::setenv(n, v)
+        return true
+    end
     if sys::hasenv(n) is
         sys::setenv(n, v)
         return true
@@ -301,7 +462,7 @@ end
 
 pub fn unset(sh: &mut Shell, n: string) is
     if find(sh.ro, n) >= 0 is
-        sys::err_line("hsh: " + n + ": zmienna tylko do odczytu")
+        report(sh, n + ": zmienna tylko do odczytu")
         return
     end
     sys::unsetenv(n)
@@ -316,7 +477,7 @@ end
 
 pub fn export_var(sh: &mut Shell, n: string, v: string) is
     if find(sh.ro, n) >= 0 is
-        sys::err_line("hsh: " + n + ": zmienna tylko do odczytu")
+        report(sh, n + ": zmienna tylko do odczytu")
         sh.status = 1
         return
     end
