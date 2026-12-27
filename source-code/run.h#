@@ -10,13 +10,17 @@ mod arith
 mod cond
 mod builtins
 mod security
+mod textcmds
+mod check
+get [std::recover] from [*]
 
 pub fn run_source(sh: &mut state::Shell, src: string) is
     let p: parse::Parsed = parse::parse(src)
     if p.err != "" || p.incomplete is
-        let mut msg: string = p.err
-        if msg == "" is msg = "błąd składni: nieoczekiwany koniec wejścia" end
-        sys::err_line("hsh: " + msg)
+        ;; `eval`, `$(...)`, trap: pozycje dotyczą tego fragmentu, nie całego pliku
+        let mut name: string = "hsh"
+        if sh.src_id > 0 is name = sh.src_names[sh.src_id - 1] + " (eval, linia " + to_string(sh.line) + ")" end
+        check::report(name, src, p)
         sh.status = 2
         return
     end
@@ -28,22 +32,40 @@ fn stopping(sh: &mut state::Shell) -> bool is
     return !sh.running || sh.abort || sh.brk > 0 || sh.cont > 0 || sh.ret
 end
 
+;; sygnały z `trap` są zablokowane i odbierane między poleceniami
 pub fn check_traps(sh: &mut state::Shell) is
-    let names: [string] = ["INT", "TERM", "HUP"]
-    let nums: [int] = [2, 15, 1]
+    let mut int_trapped: bool = false
     let mut i: int = 0
-    while i < 3 is
-        let t: int = state::find(sh.traps, names[i])
-        ;; SIGINT w trybie interaktywnym jest zablokowany, więc też trzeba go odebrać
-        if (t >= 0 || (i == 0 && sh.jc)) && sys::take_signal(nums[i]) is
-            if t >= 0 is
-                run_trap(sh, sh.trapcmds[t])
-            else is
-                sh.abort = true
-                sh.status = 130
-            end
-        end
+    while i < sh.traps.len() is
+        let num: int = sys::signal_number(sh.traps[i])
+        if num == 2 is int_trapped = true end
+        if num > 0 && sys::take_signal(num) is run_trap(sh, sh.trapcmds[i]) end
         i += 1
+    end
+    ;; SIGINT w trybie interaktywnym jest zablokowany, więc też trzeba go odebrać
+    if sh.jc && !int_trapped && sys::take_signal(2) is
+        sh.abort = true
+        sh.status = 130
+    end
+end
+
+;; polecenie zakończone błędem: `trap ERR`, potem `set -e`
+fn failed(sh: &mut state::Shell) is
+    if sh.status == 0 || sh.cond != 0 is return end
+    if !sh.in_err_trap && (sh.calls == 0 || sh.errtrace) is
+        let t: int = state::find(sh.traps, "ERR")
+        if t >= 0 is
+            sh.in_err_trap = true
+            run_trap(sh, sh.trapcmds[t])
+            sh.in_err_trap = false
+        end
+    end
+    if sh.errexit is
+        ;; `set -e` kończy skrypt po cichu — powiedz gdzie i dlaczego
+        if sh.running && sh.src_id > 0 is
+            state::report(sh, "set -e: polecenie zakończyło się kodem " + to_string(sh.status) + ", skrypt przerwany")
+        end
+        sh.running = false
     end
 end
 
@@ -52,7 +74,13 @@ pub fn run_trap(sh: &mut state::Shell, cmd: string) is
     let status: int = sh.status
     let was_running: bool = sh.running
     sh.running = true
+    let base: int = sh.line_base
+    sh.line_base = 0
+    let src: int = sh.src_id
+    sh.src_id = 0       ;; tekst trapa nie jest linią skryptu
     run_source(sh, cmd)
+    sh.src_id = src
+    sh.line_base = base
     if sh.running is
         sh.status = status
         sh.running = was_running
@@ -72,6 +100,19 @@ end
 
 pub fn run_node(sh: &mut state::Shell, n: parse::Node) is
     if stopping(sh) is return end
+    if n.line > 0 is sh.line = sh.line_base + n.line end
+    let mark: int = sh.psub_fds.len()
+    dispatch(sh, n)
+    if sh.psub_fds.len() > mark is close_procsubs(sh, mark) end
+end
+
+fn single_status(sh: &mut state::Shell) is
+    sh.ps_single = sh.status
+    sh.ps_piped = false
+    sh.ps_dirty = true
+end
+
+fn dispatch(sh: &mut state::Shell, n: parse::Node) is
     let k: string = n.kind
     if k == "seq" is
         let mut i: int = 0
@@ -93,24 +134,37 @@ pub fn run_node(sh: &mut state::Shell, n: parse::Node) is
         run_if(sh, n)
     elsif k == "while" || k == "until" is
         run_while(sh, n)
-    elsif k == "for" || k == "cfor" || k == "case" || k == "group" || k == "arith" || k == "cond" is
+    elsif k == "for" || k == "cfor" || k == "case" || k == "group" || k == "arith" || k == "cond" || k == "select" is
         run_compound(sh, n)
-        if (k == "cond" || k == "arith") && sh.errexit && sh.status != 0 && sh.cond == 0 is sh.running = false end
+        if k == "cond" || k == "arith" is
+            single_status(sh)
+            failed(sh)
+        end
+    elsif k == "coproc" is
+        run_coproc(sh, n)
     elsif k == "func" is
         let at: int = state::find_func(sh, n.name)
-        if at >= 0 is sh.funcs[at] = n else is sh.funcs.push(n) end
+        let mut f: parse::Node = n
+        f.src = sh.src_id
+        if at >= 0 is sh.funcs[at] = f else is sh.funcs.push(f) end
         sh.status = 0
     elsif k == "bg" is
         run_background(sh, n)
     else is
         if k == "cmd" is
             run_cmd(sh, n)
+            single_status(sh)
         elsif k == "pipe" is
             run_pipeline(sh, n)
+            if n.kids.len() > 1 is
+                sh.ps_piped = true
+                sh.ps_dirty = true
+            end
         elsif k == "subshell" is
             run_subshell(sh, n)
+            single_status(sh)
         end
-        if sh.errexit && sh.status != 0 && sh.cond == 0 && !(k == "pipe" && n.flag) is sh.running = false end
+        if !(k == "pipe" && n.flag) is failed(sh) end
     end
 end
 
@@ -176,7 +230,7 @@ end
 fn arith_value(sh: &mut state::Shell, src: string) -> int is
     let (v, err) = arith::eval(sh, expand::heredoc(sh, src))
     if err != "" is
-        sys::err_line("hsh: " + err)
+        state::report(sh, err)
         sh.status = 1
         sh.abort = true
         return 0
@@ -228,19 +282,165 @@ fn run_compound(sh: &mut state::Shell, n: parse::Node) is
         let subject: string = expand::single(sh, n.name)
         sh.status = 0
         let mut i: int = 0
-        let mut hit: bool = false
-        while i < n.kids.len() && !hit is
+        let mut done: bool = false
+        let mut fall: bool = false      ;; po `;&` następna gałąź bez testu
+        while i < n.kids.len() && !done && !stopping(sh) is
             let arm: parse::Node = n.kids[i]
+            let mut hit: bool = fall
             let mut j: int = 0
             while j < arm.words.len() && !hit is
                 hit = sys::fnmatch(expand::pattern(sh, arm.words[j]), subject)
                 j += 1
             end
-            if hit is run_node(sh, arm.kids[0]) end
+            if hit is
+                run_node(sh, arm.kids[0])
+                fall = arm.name == ";&"
+                done = !fall && arm.name != ";;&"
+            end
             i += 1
         end
+    elsif n.kind == "select" is
+        run_select(sh, n)
     end
     restore(saved)
+end
+
+;; `select x in ...; do ...; done` — menu i pytania idą na stderr
+fn run_select(sh: &mut state::Shell, n: parse::Node) is
+    let mut items: [string] = sh.args
+    if n.flag is items = expand::words(sh, n.words) end
+    sh.status = 0
+    if items.len() == 0 is return end
+    sh.loops += 1
+    let mut show: bool = true
+    let mut last: int = 0
+    while sh.running && !sh.abort is
+        if show is
+            let mut i: int = 0
+            while i < items.len() is
+                sys::err_line(to_string(i + 1) + ") " + items[i])
+                i += 1
+            end
+        end
+        let mut prompt: string = "#? "
+        if state::has_var(sh, "PS3") is prompt = state::get(sh, "PS3") end
+        sys::err_text(prompt)
+        let (text, found) = textcmds::record(0, 10, -1)
+        if !found && text == "" is
+            sys::out("\n")
+            last = 1
+            break
+        end
+        let reply: string = text.trim()
+        state::set(sh, "REPLY", text)
+        show = reply == ""
+        if show is continue end
+        let mut chosen: string = ""
+        if state::is_number(reply) is
+            let k: int = reply.parse_int()
+            if k >= 1 && k <= items.len() is chosen = items[k - 1] end
+        end
+        state::set(sh, n.name, chosen)
+        run_node(sh, n.kids[0])
+        last = sh.status
+        if loop_exit(sh) is break end
+        show = state::get(sh, "REPLY") == ""
+    end
+    sh.loops -= 1
+    if !sh.abort is sh.status = last end
+end
+
+;; ── podstawianie procesów i coproc ─────────────────────────────────────────
+
+;; `<(src)` / `>(src)` -> ścieżka /dev/fd/N; deskryptor żyje do końca polecenia
+pub fn procsub(sh: &mut state::Shell, src: string, writes: bool) -> string is
+    let (r, w) = sys::pipe()
+    let pid: int = sys::fork()
+    if pid == 0 is
+        let mut i: int = 0
+        while i < sh.psub_fds.len() is
+            sys::close(sh.psub_fds[i])
+            i += 1
+        end
+        sh.psub_fds = state::no_ints()
+        if writes is
+            sys::close(w)
+            move_fd(r, 0)
+        else is
+            sys::close(r)
+            move_fd(w, 1)
+        end
+        sh.jc = false
+        child_setup(sh, 0, false)
+        sh.line_base = sh.line - 1
+        run_source(sh, src)
+        child_exit(sh)
+    end
+    let mut keep: int = r
+    if writes is
+        keep = w
+        sys::close(r)
+    else is
+        sys::close(w)
+    end
+    ;; jak w bashu nie czekamy na drugi koniec; sprzątamy go, gdy sam skończy
+    sh.zombies.push(pid)
+    sh.psub_fds.push(keep)
+    return "/dev/fd/" + to_string(keep)
+end
+
+fn close_procsubs(sh: &mut state::Shell, mark: int) is
+    let mut fds: [int] = []
+    let mut i: int = 0
+    while i < sh.psub_fds.len() is
+        if i < mark is fds.push(sh.psub_fds[i]) else is sys::close(sh.psub_fds[i]) end
+        i += 1
+    end
+    sh.psub_fds = fds
+    let mut alive: [int] = []
+    i = 0
+    while i < sh.zombies.len() is
+        if sys::wait(sh.zombies[i], true) == -2 is alive.push(sh.zombies[i]) end
+        i += 1
+    end
+    sh.zombies = alive
+end
+
+fn run_coproc(sh: &mut state::Shell, n: parse::Node) is
+    let (in_r, in_w) = sys::pipe()
+    let (out_r, out_w) = sys::pipe()
+    let pid: int = sys::fork()
+    if pid == 0 is
+        sys::close(in_w)
+        sys::close(out_r)
+        move_fd(in_r, 0)
+        move_fd(out_w, 1)
+        sh.jc = false
+        child_setup(sh, 0, false)
+        run_node(sh, n.kids[0])
+        child_exit(sh)
+    end
+    sys::close(in_r)
+    sys::close(out_w)
+    if pid < 0 is
+        state::report(sh, "fork nie powiódł się")
+        sh.status = 1
+        return
+    end
+    ;; programy nie dziedziczą końców coproc, inaczej nigdy nie dostałby EOF
+    sys::cloexec(out_r)
+    sys::cloexec(in_w)
+    if state::new_array(sh, n.name, false) is
+        state::set_elem(sh, n.name, "0", to_string(out_r))
+        state::set_elem(sh, n.name, "1", to_string(in_w))
+    end
+    state::set(sh, n.name + "_PID", to_string(pid))
+    let id: int = next_job_id(sh)
+    let pids: [int] = [pid]
+    let st: [int] = [-2]
+    sh.jobs.push(state::Job { id: id, pgid: pid, pids: pids, st: st, cmd: "coproc " + describe(n.kids[0]) })
+    sh.last_bg = pid
+    sh.status = 0
 end
 
 ;; ── przekierowania ─────────────────────────────────────────────────────────
@@ -282,7 +482,7 @@ pub fn redirect(sh: &mut state::Shell, redirs: [parse::Redir]) -> [int] is
                 save_fd(&mut saved, fd)
                 if name == "-" is sys::close(fd) else is
                     if sys::dup2(name.parse_int(), fd) < 0 is
-                        sys::err_line("hsh: " + name + ": zły deskryptor")
+                        state::report(sh, name + ": zły deskryptor")
                         return fail_redirect(sh, saved)
                     end
                 end
@@ -293,15 +493,23 @@ pub fn redirect(sh: &mut state::Shell, redirs: [parse::Redir]) -> [int] is
                 src = sys::open_read(name)
             else is
                 if sh.restricted is
-                    sys::err_line("hsh: tryb restricted: przekierowanie zablokowane")
+                    state::report(sh, "tryb restricted: przekierowanie zablokowane")
                     return fail_redirect(sh, saved)
                 end
-                src = sys::open_write(name, op == ">>" || op == "&>>")
+                if sh.noclobber && (op == ">" || op == "&>" || op == ">&") is
+                    src = sys::open_new(name)
+                    if src == -2 is
+                        state::report(sh, name + ": nie można nadpisać istniejącego pliku (noclobber; użyj >|)")
+                        return fail_redirect(sh, saved)
+                    end
+                else is
+                    src = sys::open_write(name, op == ">>" || op == "&>>")
+                end
                 both = op == "&>" || op == "&>>" || op == ">&"
             end
         end
         if src < 0 is
-            sys::err_line("hsh: " + name + ": nie można otworzyć")
+            state::report(sh, name + ": nie można otworzyć")
             return fail_redirect(sh, saved)
         end
         save_fd(&mut saved, fd)
@@ -320,6 +528,15 @@ fn fail_redirect(sh: &mut state::Shell, saved: [int]) -> [int] is
     sh.status = 1
     let bad: [int] = [-100]
     return bad
+end
+
+;; `exec >plik`: przekierowanie zostaje, kopie są niepotrzebne
+fn discard(saved: [int]) is
+    let mut i: int = 0
+    while i + 1 < saved.len() is
+        if saved[i + 1] >= 0 is sys::close(saved[i + 1]) end
+        i += 2
+    end
 end
 
 pub fn restore(saved: [int]) is
@@ -394,6 +611,7 @@ pub fn wait_foreground(sh: &mut state::Shell, pgid: int, pids: [int], cmd: strin
         ;; żeby nie cofać świadomego `stty`
         if stopped || failed > 128 is sys::tty_restore(sh.tty) end
     end
+    sh.ps_list = st
     let mut last: int = st[st.len() - 1]
     if stopped is
         let id: int = next_job_id(sh)
@@ -441,7 +659,7 @@ fn run_background(sh: &mut state::Shell, n: parse::Node) is
         child_exit(sh)
     end
     if pid < 0 is
-        sys::err_line("hsh: fork nie powiódł się")
+        state::report(sh, "fork nie powiódł się")
         sh.status = 1
         return
     end
@@ -515,6 +733,12 @@ end
 
 ;; `$(...)`
 pub fn capture(sh: &mut state::Shell, src: string) -> string is
+    let bare: string = src.trim()
+    ;; `$(<plik)`: sama zawartość pliku, bez forka
+    if bare.starts_with("<") && !bare.starts_with("<<") && !bare.starts_with("<(") is
+        let target: string = bare[1..bare.len()].trim()
+        if target != "" && !sys::has_any(target, " \t\n;|&<>") is return file_text(sh, expand::single(sh, target)) end
+    end
     let (r, w) = sys::pipe()
     let pid: int = sys::fork()
     if pid == 0 is
@@ -522,6 +746,7 @@ pub fn capture(sh: &mut state::Shell, src: string) -> string is
         move_fd(w, 1)
         sh.jc = false
         child_setup(sh, 0, false)
+        sh.line_base = sh.line - 1
         run_source(sh, src)
         child_exit(sh)
     end
@@ -537,6 +762,23 @@ pub fn capture(sh: &mut state::Shell, src: string) -> string is
     sh.cmdsub_status = st
     if st == 130 && sh.jc is sh.abort = true end
     while text.ends_with("\n") is text = text[0..text.len() - 1] end
+    return text
+end
+
+;; bez końcowych znaków nowej linii, jak `$(...)`
+fn file_text(sh: &mut state::Shell, path: string) -> string is
+    let fd: int = sys::open_read(path)
+    if fd < 0 is
+        state::report(sh, path + ": nie można otworzyć")
+        sh.status = 1
+        sh.cmdsub_status = 1
+        return ""
+    end
+    let mut text: string = sys::read_all(fd)
+    sys::close(fd)
+    while text.ends_with("\n") is text = text[0..text.len() - 1] end
+    sh.status = 0
+    sh.cmdsub_status = 0
     return text
 end
 
@@ -634,7 +876,7 @@ pub fn assign_word(sh: &mut state::Shell, w: string) is
         else is
             let (v, err) = arith::eval(sh, expand::single(sh, key))
             if err != "" is
-                sys::err_line("hsh: " + err)
+                state::report(sh, err)
                 sh.status = 1
                 return
             end
@@ -721,6 +963,15 @@ fn run_cmd(sh: &mut state::Shell, n: parse::Node) is
     let name: string = argv[0]
     let fi: int = state::find_func(sh, name)
 
+    if fi < 0 && sh.denied.len() > 0 && (name == "echo" || name == "printf" || name == "test" || name == "[") is
+        let hit: string = security::is_denied_command(argv.join(" "), sh.denied)
+        if hit != "" is
+            state::report(sh, "polecenie zablokowane w konfiguracji: " + hit)
+            sh.status = 1
+            return
+        end
+    end
+
     if fi >= 0 || builtins::is_builtin(name) is
         if name == "exec" is
             run_exec(sh, n, argv)
@@ -764,7 +1015,7 @@ fn run_cmd(sh: &mut state::Shell, n: parse::Node) is
         exec_here(sh, n, first, argv)
     end
     if pid < 0 is
-        sys::err_line("hsh: fork nie powiódł się")
+        state::report(sh, "fork nie powiódł się")
         sh.status = 1
         return
     end
@@ -783,12 +1034,14 @@ fn run_alias(sh: &mut state::Shell, n: parse::Node, first: int, value: string) i
     end
     let p: parse::Parsed = parse::parse(parts.join(" "))
     if p.err != "" || p.incomplete is
-        sys::err_line("hsh: błąd w aliasie " + head)
+        state::report(sh, "błąd w aliasie " + head)
         sh.status = 2
         return
     end
     let depth: int = sh.alias_busy.len()
     sh.alias_busy.push(head)
+    let base: int = sh.line_base
+    sh.line_base = sh.line - 1      ;; błędy wskazują linię z aliasem
     let mut root: parse::Node = p.root
     if root.kids.len() == 1 && root.kids[0].kind == "cmd" is
         let mut c: parse::Node = root.kids[0]
@@ -805,6 +1058,7 @@ fn run_alias(sh: &mut state::Shell, n: parse::Node, first: int, value: string) i
             restore(saved)
         end
     end
+    sh.line_base = base
     sh.alias_busy = state::without(sh.alias_busy, depth)
 end
 
@@ -813,13 +1067,13 @@ fn allowed(sh: &mut state::Shell, argv: [string]) -> bool is
     if sh.restricted is
         let v: string = security::restricted_violation(line)
         if v != "" is
-            sys::err_line("hsh: zablokowane w trybie restricted: " + v)
+            state::report(sh, "zablokowane w trybie restricted: " + v)
             return false
         end
     end
     let denied: string = security::is_denied_command(line, sh.denied)
     if denied != "" is
-        sys::err_line("hsh: polecenie zablokowane w konfiguracji: " + denied)
+        state::report(sh, "polecenie zablokowane w konfiguracji: " + denied)
         return false
     end
     if sh.confirm_dangerous && sh.interactive && !sh.approved is
@@ -846,14 +1100,14 @@ fn exec_here(sh: &mut state::Shell, n: parse::Node, first: int, argv: [string]) 
     let errno: int = sys::exec(argv)
     let name: string = argv[0]
     if errno == 2 && !name.contains("/") is
-        sys::err_line("hsh: " + name + ": nie znaleziono polecenia" + builtins::hint(sh, name))
+        state::report(sh, name + ": nie znaleziono polecenia" + builtins::hint(sh, name))
         sys::exit_now(127)
     end
     if errno == 2 is
-        sys::err_line("hsh: " + name + ": nie ma takiego pliku")
+        state::report(sh, name + ": nie ma takiego pliku")
         sys::exit_now(127)
     end
-    sys::err_line("hsh: " + name + ": nie można uruchomić")
+    state::report(sh, name + ": nie można uruchomić")
     sys::exit_now(126)
 end
 
@@ -862,6 +1116,7 @@ fn run_exec(sh: &mut state::Shell, n: parse::Node, argv: [string]) is
     if saved.len() > 0 && saved[0] == -100 is return end
     if argv.len() == 1 is
         sh.status = 0       ;; `exec >plik` zostaje na stałe
+        discard(saved)
         return
     end
     let mut rest: [string] = []
@@ -877,14 +1132,14 @@ fn run_exec(sh: &mut state::Shell, n: parse::Node, argv: [string]) is
     end
     sys::reset_signals()
     sys::exec(rest)
-    sys::err_line("hsh: exec: " + rest[0] + ": nie można uruchomić")
+    state::report(sh, "exec: " + rest[0] + ": nie można uruchomić")
     sh.status = 127
     if !sh.interactive is sh.running = false end
 end
 
 pub fn call_function(sh: &mut state::Shell, at: int, argv: [string]) is
     if sh.calls >= 500 is
-        sys::err_line("hsh: " + argv[0] + ": zbyt głęboka rekurencja")
+        state::report(sh, argv[0] + ": zbyt głęboka rekurencja")
         sh.status = 1
         sh.abort = true
         return
@@ -903,11 +1158,24 @@ pub fn call_function(sh: &mut state::Shell, at: int, argv: [string]) is
     sh.calls += 1
     let loops: int = sh.loops
     sh.loops = 0
+    let src: int = sh.src_id
+    let base: int = sh.line_base
+    if f.src > 0 is
+        sh.src_id = f.src
+        sh.line_base = 0
+    end
     run_node(sh, f.kids[0])
+    sh.src_id = src
+    sh.line_base = base
     sh.loops = loops
     sh.calls -= 1
     sh.ret = false
     sh.args = old
+    unwind_locals(sh, mark, amark)
+end
+
+;; przywraca to, co przesłonił `local` (od znaczników w górę)
+fn unwind_locals(sh: &mut state::Shell, mark: int, amark: int) is
     let mut k: int = sh.lnames.len() - 1
     while k >= mark is
         let lname: string = sh.lnames[k]
@@ -933,4 +1201,138 @@ pub fn call_function(sh: &mut state::Shell, at: int, argv: [string]) is
         q += 1
     end
     sh.larrays = keep
+end
+
+;; ── siatka bezpieczeństwa ──────────────────────────────────────────────────
+;; W edycji 2027 błąd w samym hsh (indeks poza tablicą, dzielenie przez zero)
+;; to panika. Łapiemy ją na granicy polecenia, żeby shell nie znikał.
+
+fn keep_std() -> [int] is
+    let mut saved: [int] = []
+    let mut fd: int = 0
+    while fd < 3 is
+        saved.push(fd)
+        saved.push(sys::dup_far(fd))     ;; daleko, żeby `exec 10>plik` w to nie trafił
+        fd += 1
+    end
+    return saved
+end
+
+fn report_fault(what: string) is
+    sys::err_line("hsh: błąd wewnętrzny, polecenie przerwane: " + what)
+end
+
+;; parsowanie, które nigdy nie zabija shella
+pub fn parse_safe(src: string) -> parse::Parsed is
+    let mut hold: Holder = Holder { p: parse::Parsed { root: parse::node("seq"), incomplete: false, err: "", pos: 0, len: 1, open_word: "", open_pos: -1 } }
+    let e = recover::run(|| is
+        hold.p = parse::parse(src)
+    end)
+    let what: string = to_string(e)
+    if what != "" is
+        report_fault(what)
+        return parse::Parsed { root: parse::node("seq"), incomplete: false, err: "nie można sparsować polecenia", pos: 0, len: 1, open_word: "", open_pos: -1 }
+    end
+    return hold.p
+end
+
+struct Holder is
+    pub p: parse::Parsed
+end
+
+pub fn run_guarded(sh: &mut state::Shell, root: parse::Node) is
+    let owner: int = sys::current_pid()
+    let std: [int] = keep_std()
+    let cond: int = sh.cond
+    let loops: int = sh.loops
+    let calls: int = sh.calls
+    let args: [string] = sh.args
+    let mark: int = sh.lnames.len()
+    let amark: int = sh.larrays.len()
+    let busy: int = sh.alias_busy.len()
+    let psubs: int = sh.psub_fds.len()
+    let src: int = sh.src_id
+    let e = recover::run(|| is
+        run_node(sh, root)
+    end)
+    let what: string = to_string(e)
+    if what == "" is
+        discard(std)
+        return
+    end
+    let child: bool = sys::current_pid() != owner
+    ;; panika w procesie potomnym: nie może wrócić i udawać drugiego shella
+    if child is
+        report_fault(what)
+        sys::exit_now(70)
+    end
+    restore(std)     ;; najpierw terminal, żeby komunikat nie zginął w `2>/dev/null`
+    report_fault(what)
+    close_procsubs(sh, psubs)
+    unwind_locals(sh, mark, amark)
+    while sh.alias_busy.len() > busy is sh.alias_busy = state::without(sh.alias_busy, sh.alias_busy.len() - 1) end
+    sh.args = args
+    sh.cond = cond
+    sh.loops = loops
+    sh.calls = calls
+    sh.brk = 0
+    sh.cont = 0
+    sh.ret = false
+    sh.abort = false
+    sh.in_err_trap = false
+    sh.in_child = false
+    sh.line_base = 0
+    sh.src_id = src
+    sh.status = 70
+    if sh.jc is
+        sys::give_terminal(sys::getpgrp())
+        sys::tty_restore(sh.tty)
+    end
+    ;; skrypt po błędzie wewnętrznym nie idzie dalej
+    if !sh.interactive is sh.running = false end
+end
+
+;; najpierw analiza całego pliku, dopiero potem wykonanie
+pub fn run_script(sh: &mut state::Shell, name: string, src: string) is
+    let _old: int = state::enter_source(sh, name, src)
+    let a: check::Analysis = check::analyze(name, src, false)
+    if !a.ok is
+        sh.status = 2
+        return
+    end
+    run_guarded(sh, a.p.root)
+end
+
+;; powitanie systemowe na starcie powłoki interaktywnej; jego błąd nie wpływa na sesję
+pub fn motd(sh: &mut state::Shell) is
+    let path: string = "/usr/libexec/hackeros-motd"
+    if !sys::is_file(path) is return end
+    let pid: int = sys::fork()
+    if pid == 0 is
+        child_setup(sh, 0, true)
+        sh.errexit = false
+        sh.nounset = false
+        sh.xtrace = false
+        if sys::is_exec(path) is
+            ;; decyduje `#!` ze skryptu
+            let argv: [string] = [path]
+            sys::exec(argv)
+            sys::err_line("hsh: " + path + ": nie można uruchomić")
+            sys::exit_now(126)
+        end
+        ;; brak prawa wykonywania: interpretuje sam hsh
+        let fd: int = sys::open_read(path)
+        if fd < 0 is sys::exit_now(126) end
+        let text: string = sys::read_all(fd)
+        sys::close(fd)
+        sh.arg0 = path
+        run_script(sh, path, text)
+        child_exit(sh)
+    end
+    if pid < 0 is return end
+    if sh.jc is sys::setpgid(pid, pid) end
+    let pids: [int] = [pid]
+    wait_foreground(sh, pid, pids, path)
+    sh.status = 0
+    sh.abort = false
 end
