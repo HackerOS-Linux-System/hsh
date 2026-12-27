@@ -1,43 +1,188 @@
 using: 2027
+;; hsh :: settings — ekran ustawień na bibliotece `tui` (Model → Update → View).
 
+get [std::fs] from [*]
+get [bit::tui as tui] from [*]
+
+mod sys
+mod state
 mod theme
-;; Returns the chosen theme name, or "" if the user backed out
-;; (blank/invalid input). `read_line_fn` is the caller's own
-;; line-reading call (typically `hp::editor_readline_with`) — this
-;; module has no dependency on hprompt itself, it just prints the menu
-;; and interprets whatever line the caller already read.
-pub fn settings_render_theme_menu() is
-    writeln("Wybierz motyw:")
-    let names = theme::theme_names()
-    let mut i = 0
-    while i < names.len() is
-        let cur = i
-        i = i + 1
-        writeln("  " + to_string(cur + 1) + ") " + names[cur])
-    end
-    writeln("Wpisz numer (lub puste, aby anulować):")
+mod textcmds
+
+struct M is
+    pub row: int
+    pub theme: int
+    pub vi: bool
+    pub confirm: bool
+    pub save: bool
 end
 
-pub fn settings_parse_theme_choice(input: string) -> string is
-    let trimmed = input.trim()
-    if trimmed == "" is return "" end
-    if !all_digits(trimmed) is return "" end
-    let idx = trimmed.parse_int() - 1
-    let names = theme::theme_names()
-    if idx < 0 is return "" end
-    if idx >= names.len() is return "" end
-    return names[idx]
+fn names() -> [string] is return theme::theme_names() end
+
+fn theme_index(name: string) -> int is
+    let i: int = state::find(names(), name)
+    if i < 0 is return 0 end
+    return i
 end
 
-fn all_digits(s: string) -> bool is
-    if s.len() == 0 is return false end
-    let mut i = 0
-    let mut ok = true
-    while i < s.len() is
-        let cur = i
-        i = i + 1
-        let c = s[cur..cur + 1]
-        if c < "0" || c > "9" is ok = false end
+fn yes_no(v: bool) -> string is
+    if v is return "tak" end
+    return "nie"
+end
+
+fn mode_name(vi: bool) -> string is
+    if vi is return "vi" end
+    return "emacs"
+end
+
+fn row_text(selected: bool, label: string, value: string) -> string is
+    if selected is return tui::colorize("› " + label + "‹ " + value + " ›", "bright_cyan") end
+    return "  " + label + "  " + value
+end
+
+;; tak będzie wyglądał prompt w wybranym motywie
+fn preview(name: string) -> string is
+    let t: theme::Theme = theme::theme_by_name(name)
+    let rst: string = theme::theme_reset()
+    let mut s: string = t.time_color + "12:34:56" + rst + "  " + t.dir_color + "~/projekt" + rst
+    s = s + "  " + t.git_color + "(main)" + rst + "  " + t.prompt_ok + t.prompt_char + rst + " "
+    s = s + t.cmd_ok_color + "ls" + rst + " " + t.flag_color + "-la" + rst + " " + t.string_color + "\"tekst\"" + rst
+    s = s + " " + t.var_color + "$HOME" + rst
+    return s
+end
+
+fn view(model: any) -> string is
+    let m: M = model
+    let all: [string] = names()
+    let mut body: string = row_text(m.row == 0, "Motyw                     ", all[m.theme])
+    body = body + "\n" + row_text(m.row == 1, "Tryb edycji               ", mode_name(m.vi))
+    body = body + "\n" + row_text(m.row == 2, "Potwierdzaj groźne komendy", yes_no(m.confirm))
+    body = body + "\n\n" + preview(all[m.theme])
+    let help: string = "↑↓ wybór   ←→ zmiana   enter zapisz   esc anuluj"
+    return tui::box_titled("Ustawienia hsh", body, "rounded", "cyan") + "\n" + tui::colorize(help, "bright_black")
+end
+
+fn change(m: M, step: int) -> M is
+    let mut n: M = copy(m)
+    if n.row == 0 is
+        let count: int = names().len()
+        n.theme = (n.theme + step + count) % count
+    elsif n.row == 1 is
+        n.vi = !n.vi
+    else is
+        n.confirm = !n.confirm
     end
-    return ok
+    return n
+end
+
+fn update(model: any, msg: any) -> (any, fn() -> any) is
+    let mut m: M = model
+    let key: string = tui::msg_key(msg)
+    if key == "esc" || key == "q" is return (m, tui::cmd_quit()) end
+    if key == "enter" || key == "s" is
+        m.save = true
+        return (m, tui::cmd_quit())
+    end
+    if key == "up" || key == "k" is m.row = (m.row + 2) % 3 end
+    if key == "down" || key == "j" || key == "tab" is m.row = (m.row + 1) % 3 end
+    if key == "left" || key == "h" is m = change(m, -1) end
+    if key == "right" || key == "l" || key == "space" is m = change(m, 1) end
+    return (m, tui::cmd_none())
+end
+
+;; ── zapis do ~/.hshrc ──────────────────────────────────────────────────────
+
+;; podmienia `key = ...` w sekcji (zachowuje komentarz), a gdy go brak — dopisuje
+pub fn rc_set(text: string, section: string, key: string, value: string) -> string is
+    let lines: [string] = text.split("\n")
+    let mut out: [string] = []
+    let mut current: string = ""
+    let mut done: bool = false
+    let mut i: int = 0
+    while i < lines.len() is
+        let line: string = lines[i]
+        let t: string = line.trim()
+        i += 1
+        if t.starts_with("[") && t.ends_with("]") is
+            current = t[1..t.len() - 1].trim()
+        elsif !done && current == section && t.index_of("=") > 0 && t[0..t.index_of("=")].trim() == key is
+            let mut comment: string = ""
+            let hash: int = line.index_of("#")
+            if hash >= 0 is comment = "   " + line[hash..line.len()] end
+            out.push(key + " = " + value + comment)
+            done = true
+            continue
+        end
+        out.push(line)
+    end
+    if done is return out.join("\n") end
+    let mut added: [string] = []
+    i = 0
+    while i < out.len() is
+        added.push(out[i])
+        if !done && out[i].trim() == "[" + section + "]" is
+            added.push(key + " = " + value)
+            done = true
+        end
+        i += 1
+    end
+    if !done is
+        added.push("[" + section + "]")
+        added.push(key + " = " + value)
+        added.push("")
+    end
+    return added.join("\n")
+end
+
+fn save(sh: &mut state::Shell, theme_name: string, vi: bool, confirm: bool) is
+    let path: string = state::get(sh, "HOME") + "/.hshrc"
+    let mut text: string = ""
+    if fs::exists(path) is text = fs::read_lines(path).join("\n") + "\n" end
+    text = rc_set(text, "shell", "default_theme", "\"" + theme_name + "\"")
+    text = rc_set(text, "shell", "edit_mode", "\"" + mode_name(vi) + "\"")
+    text = rc_set(text, "safety", "confirm_dangerous", to_string(confirm))
+    fs::write(path, text)
+end
+
+;; bez terminala: zwykłe menu z numerami
+fn plain_menu(sh: &mut state::Shell) is
+    let all: [string] = names()
+    sys::out("Wybierz motyw:\n")
+    let mut i: int = 0
+    while i < all.len() is
+        sys::out("  " + to_string(i + 1) + ") " + all[i] + "\n")
+        i += 1
+    end
+    sys::out("Numer (pusty = anuluj): ")
+    let (line, _found) = textcmds::record(0, 10, -1)
+    let t: string = line.trim()
+    if !state::is_number(t) is return end
+    let k: int = t.parse_int()
+    if k < 1 || k > all.len() is return end
+    sh.theme_name = all[k - 1]
+    sys::out("Motyw ustawiony na: " + sh.theme_name + "\n")
+end
+
+pub fn open(sh: &mut state::Shell) is
+    sh.status = 0
+    sys::flush()
+    if !sys::isatty(0) || !sys::isatty(1) is
+        plain_menu(sh)
+        return
+    end
+    let start: M = M { row: 0, theme: theme_index(sh.theme_name), vi: sh.edit_vi, confirm: sh.confirm_dangerous, save: false }
+    let init = || -> any is
+        return start
+    end
+    let done: M = tui::run_no_tick(init, update, view)
+    if !done.save is
+        sys::out("Bez zmian.\n")
+        return
+    end
+    let all: [string] = names()
+    sh.theme_name = all[done.theme]
+    sh.edit_vi = done.vi
+    sh.confirm_dangerous = done.confirm
+    save(sh, sh.theme_name, done.vi, done.confirm)
+    sys::out("Zapisano w ~/.hshrc (motyw: " + sh.theme_name + ", tryb: " + mode_name(done.vi) + ").\n")
 end
