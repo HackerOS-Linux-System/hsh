@@ -1,0 +1,130 @@
+using: 2027
+;; hsh :: diag — raporty błędów przez bibliotekę `nidus` (zawsze na stderr).
+;; HSH_DIAG=plain     -> dawne, jednoliniowe komunikaty
+;; NIDUS_STYLE=...    -> graphical | ascii | narratable | minimal | json | markdown | github
+;; NO_COLOR=1         -> bez kolorów
+
+get [bit::nidus as nidus] from [*]
+
+mod sys
+
+fn plain() -> bool is return sys::getenv("HSH_DIAG") == "plain" end
+
+fn unicode() -> bool is
+    let mut v: string = sys::getenv("LC_ALL")
+    if v == "" is v = sys::getenv("LC_CTYPE") end
+    if v == "" is v = sys::getenv("LANG") end
+    return v.contains("UTF-8") || v.contains("utf8") || v.contains("utf-8") || v.contains("UTF8")
+end
+
+fn config() -> nidus::style::Config is
+    let mut t: nidus::theme::Theme = nidus::theme_mono_unicode()
+    if sys::isatty(2) && sys::getenv("NO_COLOR") == "" is t = nidus::theme_dark() end
+    t.words = nidus::words_pl()
+    let mut style: nidus::style::Style = nidus::style::graphical()
+    if !unicode() is
+        style = nidus::style::ascii()
+        t.charset = nidus::theme_mono().charset
+    end
+    if sys::getenv("NIDUS_STYLE") != "" is style = nidus::auto_style() end
+    return nidus::config_with(style, t)
+end
+
+fn emit(d: nidus::diagnostic::Diagnostic) is
+    let text: string = nidus::render(d, config())
+    sys::err_text(text)
+    if !text.ends_with("\n") is sys::err_text("\n") end
+end
+
+;; pozycja za końcem pliku ma wskazywać koniec ostatniej linii, nie pustą linię po niej
+fn clamp(src: string, pos: int) -> int is
+    let mut at: int = pos
+    if at < 0 is at = 0 end
+    if at >= src.len() is
+        at = src.len()
+        while at > 0 && src[at - 1..at] == "\n" is at -= 1 end
+    end
+    return at
+end
+
+;; `open_pos` < 0: brak drugiej etykiety (miejsca, w którym otwarto blok)
+pub fn syntax(name: string, src: string, msg: string, pos: int, len: int,
+              open_pos: int, open_len: int, open_text: string, help: string) is
+    if plain() || src == "" is
+        sys::err_line("hsh: " + msg)
+        return
+    end
+    let at: int = clamp(src, pos)
+    let mut d: nidus::diagnostic::Diagnostic = nidus::error(msg)
+    d = d.with_code("hsh::syntax")
+    d = d.with_source(name, src)
+    d = d.with_label(nidus::primary_label(at, len, "tutaj"))
+    if open_pos >= 0 && open_pos != at is d = d.with_label(nidus::label(open_pos, open_len, open_text)) end
+    if help != "" is d = d.with_help(help) end
+    d = d.with_note("skrypt nie został uruchomiony")
+    emit(d)
+end
+
+fn help_for(msg: string) -> string is
+    if msg.contains("nie znaleziono polecenia") is return "sprawdź pisownię polecenia oraz zmienną PATH" end
+    if msg.contains("niezdefiniowana zmienna") is return "ustaw zmienną przed użyciem albo podaj wartość domyślną (operator `:-`)" end
+    if msg.contains("tylko do odczytu") is return "zmienna została oznaczona przez `readonly` — użyj innej nazwy" end
+    if msg.contains("nie można otworzyć") is return "sprawdź, czy ścieżka istnieje i czy masz do niej uprawnienia" end
+    if msg.contains("noclobber") is return "użyj `>|`, aby świadomie nadpisać plik" end
+    if msg.contains("nie można uruchomić") is return "sprawdź uprawnienia (`chmod +x`) i pierwszą linię `#!` programu" end
+    if msg.contains("rekurencja") is return "sprawdź warunek kończący rekurencję w funkcji" end
+    if msg.contains("zły deskryptor") is return "deskryptor nie jest otwarty — otwórz go przez `exec` przed użyciem" end
+    return ""
+end
+
+;; błąd w czasie wykonywania: podkreśla w linii `line` to, o czym mówi komunikat
+pub fn runtime(name: string, src: string, line: int, msg: string) is
+    if plain() is
+        sys::err_line("hsh: " + msg)
+        return
+    end
+    let mut start: int = 0
+    let mut current: int = 1
+    while current < line && start < src.len() is
+        if src[start..start + 1] == "\n" is current += 1 end
+        start += 1
+    end
+    let mut end_at: int = start
+    while end_at < src.len() && src[end_at..end_at + 1] != "\n" is end_at += 1 end
+    let text: string = src[start..end_at]
+
+    let mut at: int = 0
+    while at < text.len() && (text[at..at + 1] == " " || text[at..at + 1] == "\t") is at += 1 end
+    let mut width: int = text.len() - at
+    ;; komunikaty mają postać „nazwa: opis” — jeśli nazwa jest w linii, wskaż właśnie ją
+    let colon: int = msg.index_of(": ")
+    if colon > 0 is
+        let needle: string = msg[0..colon]
+        let found: int = text.index_of(needle)
+        if found >= 0 is
+            at = found
+            width = needle.len()
+        end
+    end
+
+    let mut d: nidus::diagnostic::Diagnostic = nidus::error(msg)
+    d = d.with_code("hsh::runtime")
+    d = d.with_source(name, src)
+    d = d.with_label(nidus::primary_label(start + at, width, "błąd wystąpił tutaj"))
+    let help: string = help_for(msg)
+    if help != "" is d = d.with_help(help) end
+    emit(d)
+end
+
+pub fn warning(name: string, src: string, pos: int, len: int, msg: string, help: string) is
+    if plain() is
+        sys::err_line("hsh: ostrzeżenie: " + msg)
+        return
+    end
+    let mut d: nidus::diagnostic::Diagnostic = nidus::warning(msg)
+    d = d.with_code("hsh::lint")
+    d = d.with_source(name, src)
+    d = d.with_label(nidus::primary_label(clamp(src, pos), len, "tutaj"))
+    if help != "" is d = d.with_help(help) end
+    emit(d)
+end
