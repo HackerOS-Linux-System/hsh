@@ -6,6 +6,7 @@ mod sys
 mod state
 mod builtins
 mod run
+mod assets
 
 pub struct Result is
     pub start: int
@@ -110,7 +111,7 @@ fn rules_for(sh: &mut state::Shell, cmd: string) -> string is
         end
         i += 1
     end
-    return ""
+    return assets::completion(cmd)
 end
 
 fn has_section(text: string, name: string) -> bool is
@@ -127,7 +128,7 @@ fn has_section(text: string, name: string) -> bool is
 end
 
 fn offer(r: &mut Result, item: string, desc: string, word: string) is
-    if !item.starts_with(word) || state::find(r.items, item) >= 0 is return end
+    if !item.starts_with(word) || r.items.len() >= 2000 || state::find(r.items, item) >= 0 is return end
     ;; opcje pokazujemy dopiero po wpisaniu `-`
     if item.starts_with("-") && !word.starts_with("-") is return end
     r.items.push(item)
@@ -152,7 +153,7 @@ fn from_rules(sh: &mut state::Shell, text: string, section: string, word: string
         if l.starts_with("!") is
             ;; wynik polecenia: jedna propozycja na linię, opcjonalnie "nazwa<TAB>opis"
             let status: int = sh.status
-            let out: [string] = run::capture(sh, l[1..l.len()]).split("\n")
+            let out: [string] = sys::lines(run::capture(sh, l[1..l.len()]))
             sh.status = status
             sh.abort = false
             let mut j: int = 0
