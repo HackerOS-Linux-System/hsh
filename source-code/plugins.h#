@@ -1,0 +1,633 @@
+using: 2027
+;; hsh :: plugins — wtyczki, motywy i uzupełnienia z indeksu awesome-zsh-plugins.
+;; Wszystko w `~/.hackeros/hsh/plugins/`. Kod zsh wykonuje prawdziwy zsh (mostek),
+;; a hsh przejmuje z niego aliasy, funkcje, zmienne, PATH i hooki.
+
+mod sys
+mod state
+mod run
+mod builtins
+mod assets
+mod runtime
+get [std::fs] from [*]
+
+pub struct Item is
+    pub kind: string     ;; "plugin" | "theme" | "completion" | "framework"
+    pub name: string
+    pub url: string
+    pub desc: string
+end
+
+pub struct Installed is
+    pub name: string
+    pub kind: string
+    pub enabled: bool
+    pub url: string
+    pub dir: string      ;; względem katalogu `plugins`
+end
+
+pub fn root(sh: &mut state::Shell) -> string is
+    return state::get(sh, "HOME") + "/.hackeros/hsh/plugins"
+end
+
+pub fn sq(s: string) -> string is return "'" + s.replace("'", "'\\''") + "'" end
+
+fn index_url(sh: &mut state::Shell) -> string is
+    let custom: string = state::get(sh, "HSH_PLUGIN_INDEX")
+    if custom != "" is return custom end
+    return "https://github.com/unixorn/awesome-zsh-plugins.git"
+end
+
+pub fn has_zsh(sh: &mut state::Shell) -> bool is return runtime::zsh(sh) != "" end
+
+;; początek polecenia uruchamiającego zsh bez plików startowych
+fn zsh_cmd(sh: &mut state::Shell) -> string is
+    let mut head: string = ""
+    let fpath: string = runtime::fpath(sh)
+    if fpath != "" is head = "FPATH=" + sq(fpath) + " " end
+    return head + sq(runtime::zsh(sh)) + " -f "
+end
+
+;; uruchamia program bez udziału powłoki; wyjście błędów idzie do `log`
+fn exec_quiet(argv: [string], log: string) -> int is
+    let pid: int = sys::fork()
+    if pid == 0 is
+        sys::reset_signals()
+        let out: int = sys::open_write(log, false)
+        if out >= 0 is
+            sys::dup2(out, 1)
+            sys::dup2(out, 2)
+        end
+        let nul: int = sys::open_read("/dev/null")
+        if nul >= 0 is sys::dup2(nul, 0) end
+        sys::setenv("GIT_TERMINAL_PROMPT", "0")
+        sys::exec(argv)
+        sys::exit_now(127)
+    end
+    if pid < 0 is return 1 end
+    return sys::wait(pid, false)
+end
+
+fn git(sh: &mut state::Shell, args: [string]) -> string is
+    sys::mkdirs(root(sh))
+    let log: string = root(sh) + "/.git.log"
+    let mut argv: [string] = ["git"]
+    let mut i: int = 0
+    while i < args.len() is
+        argv.push(args[i])
+        i += 1
+    end
+    if exec_quiet(argv, log) == 0 is return "" end
+    let lines: [string] = sys::read_file(log).trim().split("\n")
+    if lines.len() == 0 || lines[lines.len() - 1] == "" is return "git: nie udało się (czy git jest zainstalowany?)" end
+    return "git: " + lines[lines.len() - 1]
+end
+
+;; ── indeks ─────────────────────────────────────────────────────────────────
+
+pub fn refresh(sh: &mut state::Shell) -> string is
+    let dir: string = root(sh) + "/index"
+    if sys::is_dir(dir + "/.git") is return git(sh, ["-C", dir, "pull", "--ff-only", "--depth", "1", "-q"]) end
+    return git(sh, ["clone", "--depth", "1", "-q", "--", index_url(sh), dir])
+end
+
+;; `[tekst](adres)` -> `tekst`
+fn plain(s: string) -> string is
+    let mut out: string = ""
+    let mut rest: string = s
+    while true is
+        let mid: int = rest.index_of("](")
+        if mid < 0 is break end
+        let head: string = rest[0..mid]
+        let tail: string = rest[mid + 2..rest.len()]
+        let close: int = tail.index_of(")")
+        let open: int = head.index_of("[")
+        if close < 0 || open < 0 is break end
+        out = out + head[0..open] + head[open + 1..head.len()]
+        rest = tail[close + 1..tail.len()]
+    end
+    return out + rest
+end
+
+;; uwaga: `string.split` z biblioteki jest kwadratowe, a indeks ma pół megabajta - stąd `read_lines`
+pub fn parse_index(lines: [string]) -> [Item] is
+    let mut out: [Item] = []
+    let mut kind: string = ""
+    let mut i: int = 0
+    while i < lines.len() is
+        let l: string = lines[i]
+        i += 1
+        if l.starts_with("## ") is
+            let h: string = l[3..l.len()].trim()
+            kind = ""
+            if h == "Plugins" is kind = "plugin"
+            elsif h == "Themes" is kind = "theme"
+            elsif h == "Completions" is kind = "completion"
+            elsif h == "Frameworks" is kind = "framework" end
+            continue
+        end
+        if kind == "" || !l.starts_with("- [") is continue end
+        let mid: int = l.index_of("](")
+        if mid < 0 is continue end
+        let tail: string = l[mid + 2..l.len()]
+        let close: int = tail.index_of(")")
+        if close < 0 is continue end
+        let url: string = tail[0..close]
+        if !url.starts_with("https://") && !url.starts_with("http://") is continue end
+        let mut desc: string = tail[close + 1..tail.len()].trim()
+        if desc.starts_with("- ") is desc = desc[2..desc.len()] end
+        out.push(Item { kind: kind, name: l[3..mid], url: url, desc: plain(desc) })
+    end
+    return out
+end
+
+pub fn index(sh: &mut state::Shell) -> [Item] is
+    let path: string = root(sh) + "/index/README.md"
+    if !sys::is_file(path) is
+        let none: [Item] = []
+        return none
+    end
+    return parse_index(fs::read_lines(path))
+end
+
+;; ── stan ───────────────────────────────────────────────────────────────────
+
+pub struct Store is
+    pub list: [Installed]
+    pub theme: string      ;; nazwa aktywnego motywu, "" = prompt hsh
+end
+
+pub fn load(sh: &mut state::Shell) -> Store is
+    let list: [Installed] = []
+    let mut st: Store = Store { list: list, theme: "" }
+    let lines: [string] = sys::read_file(root(sh) + "/state.tsv").split("\n")
+    let mut i: int = 0
+    while i < lines.len() is
+        let p: [string] = lines[i].split("\t")
+        i += 1
+        if p.len() == 2 && p[0] == "theme" is st.theme = p[1] end
+        if p.len() == 6 && p[0] == "item" is
+            st.list.push(Installed { name: p[1], kind: p[2], enabled: p[3] == "1", url: p[4], dir: p[5] })
+        end
+    end
+    return st
+end
+
+fn save(sh: &mut state::Shell, st: Store) is
+    let mut out: [string] = []
+    if st.theme != "" is out.push("theme\t" + st.theme) end
+    let mut i: int = 0
+    while i < st.list.len() is
+        let e: Installed = st.list[i]
+        i += 1
+        let mut on: string = "0"
+        if e.enabled is on = "1" end
+        out.push("item\t" + e.name + "\t" + e.kind + "\t" + on + "\t" + e.url + "\t" + e.dir)
+    end
+    sys::mkdirs(root(sh))
+    sys::write_private(root(sh) + "/state.tsv", out.join("\n") + "\n")
+end
+
+pub fn find(st: Store, name: string) -> int is
+    let mut i: int = 0
+    while i < st.list.len() is
+        if st.list[i].name == name is return i end
+        i += 1
+    end
+    return -1
+end
+
+;; ── instalacja ─────────────────────────────────────────────────────────────
+
+struct Source is
+    pub clone: string
+    pub dir: string      ;; "repos/właściciel__repo"
+    pub sub: string      ;; podkatalog lub plik w repozytorium
+    pub err: string
+end
+
+fn safe_part(s: string) -> bool is
+    return s != "" && s != "." && s != ".." && !s.starts_with("-") && !s.contains("\\") && !s.contains("\t")
+end
+
+fn source_of(url: string) -> Source is
+    let mut u: string = url
+    let hash: int = u.index_of("#")
+    if hash >= 0 is u = u[0..hash] end
+    while u.ends_with("/") is u = u[0..u.len() - 1] end
+    let scheme: int = u.index_of("://")
+    let bad: Source = Source { clone: "", dir: "", sub: "", err: "nieobsługiwany adres: " + url }
+    if scheme < 0 is return bad end
+    let proto: string = u[0..scheme]
+    if proto != "https" && proto != "http" && proto != "file" is return bad end
+    let parts: [string] = u[scheme + 3..u.len()].split("/")
+    if proto == "file" is
+        let name: string = parts[parts.len() - 1]
+        return Source { clone: u, dir: "repos/local__" + name, sub: "", err: "" }
+    end
+    if parts.len() < 3 || !safe_part(parts[1]) || !safe_part(parts[2]) is return bad end
+    let host: string = parts[0]
+    let owner: string = parts[1]
+    let mut repo: string = parts[2]
+    if repo.ends_with(".git") is repo = repo[0..repo.len() - 4] end
+    let mut sub: [string] = []
+    if parts.len() > 3 is
+        if host != "github.com" || parts.len() < 6 || (parts[3] != "tree" && parts[3] != "blob") is return bad end
+        let mut i: int = 5
+        while i < parts.len() is
+            if !safe_part(parts[i]) is return bad end
+            sub.push(parts[i])
+            i += 1
+        end
+    end
+    return Source { clone: "https://" + host + "/" + owner + "/" + repo, dir: "repos/" + owner + "__" + repo,
+                    sub: sub.join("/"), err: "" }
+end
+
+fn clone(sh: &mut state::Shell, src: Source) -> string is
+    let full: string = root(sh) + "/" + src.dir
+    if sys::is_dir(full + "/.git") is return "" end
+    sys::mkdirs(root(sh) + "/repos")
+    return git(sh, ["clone", "--depth", "1", "--recurse-submodules", "--shallow-submodules", "-q", "--", src.clone, full])
+end
+
+fn entries(dir: string) -> [string] is return sys::glob(dir + "/*", false) end
+
+fn last_part(path: string) -> string is
+    let p: [string] = path.split("/")
+    return p[p.len() - 1]
+end
+
+fn with_suffix(dir: string, suffix: string) -> string is
+    let files: [string] = entries(dir)
+    let mut i: int = 0
+    while i < files.len() is
+        if files[i].ends_with(suffix) && sys::is_file(files[i]) is return files[i] end
+        i += 1
+    end
+    return ""
+end
+
+;; plik, który trzeba załadować
+pub fn entry_file(sh: &mut state::Shell, e: Installed) -> string is
+    let full: string = root(sh) + "/" + e.dir
+    if sys::is_file(full) is return full end
+    let mut base: string = last_part(full)
+    if base.index_of("__") >= 0 is base = base[base.index_of("__") + 2..base.len()] end
+    let mut suffixes: [string] = [".plugin.zsh", ".zsh", ".sh"]
+    if e.kind == "theme" is suffixes = [".zsh-theme", ".theme.zsh", ".zsh", ".plugin.zsh"] end
+    let mut i: int = 0
+    while i < suffixes.len() is
+        let named: [string] = [full + "/" + base + suffixes[i], full + "/" + e.name + suffixes[i], full + "/init" + suffixes[i]]
+        let mut k: int = 0
+        while k < named.len() is
+            if sys::is_file(named[k]) is return named[k] end
+            k += 1
+        end
+        let hit: string = with_suffix(full, suffixes[i])
+        if hit != "" is return hit end
+        i += 1
+    end
+    return ""
+end
+
+fn dir_of(file: string) -> string is
+    let p: [string] = file.split("/")
+    return p[0..p.len() - 1].join("/")
+end
+
+;; Oh My Zsh, którego potrzebuje większość jego motywów
+pub fn omz_dir(sh: &mut state::Shell) -> string is
+    let mine: string = root(sh) + "/repos/ohmyzsh__ohmyzsh"
+    if sys::is_dir(mine + "/lib") is return mine end
+    let home: string = state::get(sh, "HOME") + "/.oh-my-zsh"
+    if sys::is_dir(home + "/lib") is return home end
+    return ""
+end
+
+;; ── generowanie pliku ładującego ───────────────────────────────────────────
+
+fn script(sh: &mut state::Shell, name: string) -> string is
+    let dir: string = root(sh) + "/bridge"
+    let path: string = dir + "/" + name + ".zsh"
+    let text: string = assets::zsh_script(name)
+    if sys::read_file(path) != text is
+        sys::mkdirs(dir)
+        sys::write_private(path, text)
+    end
+    return path
+end
+
+pub struct Report is
+    pub code: string
+    pub aliases: int
+    pub functions: int
+    pub widgets: int
+    pub note: string
+end
+
+pub fn good_name(n: string) -> bool is
+    return n != "" && !sys::has_any(n, " \t\n;|&<>()$`'\"\\*?[]{{}}#=/")
+end
+
+;; bez zsh: tylko proste `alias x=...` i `export X=...` wprost z pliku
+fn from_text(file: string) -> Report is
+    let lines: [string] = sys::lines(sys::read_file(file))
+    let mut code: [string] = []
+    let mut n: int = 0
+    let mut i: int = 0
+    while i < lines.len() is
+        let l: string = lines[i].trim()
+        i += 1
+        if l.starts_with("alias ") && !l.starts_with("alias -") && l.index_of("=") > 0 is
+            let v: string = l[l.index_of("=") + 1..l.len()]
+            if (v.starts_with("'") && v.ends_with("'")) || (v.starts_with("\"") && v.ends_with("\"")) is
+                code.push(l)
+                n += 1
+            end
+        end
+    end
+    return Report { code: code.join("\n") + "\n", aliases: n, functions: 0, widgets: 0,
+                    note: "ten hsh zbudowano bez silnika zsh: przejęto tylko aliasy" }
+end
+
+fn inspect(sh: &mut state::Shell, file: string) -> Report is
+    if !has_zsh(sh) is return from_text(file) end
+    let dir: string = dir_of(file)
+    let status: int = sh.status
+    let raw: string = run::capture(sh, zsh_cmd(sh) + sq(script(sh, "introspect")) + " " + sq(file) + " " + sq(dir) + " </dev/null")
+    sh.status = status
+    sh.abort = false
+    let call: string = "hsh-zsh " + sq(file) + " " + sq(dir) + " "
+    let recs: [string] = raw.split(sys::chr(30))
+    let mut code: [string] = []
+    let mut r: Report = Report { code: "", aliases: 0, functions: 0, widgets: 0, note: "" }
+    if sys::is_dir(dir + "/bin") is code.push("export PATH=" + sq(dir + "/bin") + ":\"$PATH\"") end
+    let mut i: int = 0
+    while i < recs.len() is
+        let f: [string] = recs[i].split(sys::chr(31))
+        i += 1
+        if f.len() < 2 is continue end
+        let t: string = f[0]
+        ;; wieloliniowe aliasy to kod zsh (np. ostrzeżenia o wycofaniu), w hsh by nie zadziałały
+        if t == "A" && f.len() >= 3 && good_name(f[1]) && !f[2].contains("\n") is
+            code.push("alias " + f[1] + "=" + sq(f[2]))
+            r.aliases += 1
+        elsif t == "F" && good_name(f[1]) is
+            code.push("function " + f[1] + " {{ " + call + sq(f[1]) + " \"$@\"; }}")
+            r.functions += 1
+        elsif t == "E" && f.len() >= 3 && good_name(f[1]) is
+            code.push("export " + f[1] + "=" + sq(f[2]))
+        elsif t == "P" is
+            code.push("export PATH=" + sq(f[1]) + ":\"$PATH\"")
+        elsif t == "H" && f.len() >= 3 && good_name(f[2]) is
+            code.push("hsh-hook " + f[1] + " " + sq(call + sq(f[2])))
+        elsif t == "Z" && sys::is_digits(f[1]) is
+            r.widgets = f[1].parse_int()
+        elsif t == "X" is
+            r.note = f[1]
+        end
+    end
+    r.code = code.join("\n") + "\n"
+    return r
+end
+
+fn cache_path(sh: &mut state::Shell, name: string) -> string is
+    return root(sh) + "/cache/" + name.replace("/", "_").replace(" ", "_") + ".hsh"
+end
+
+;; tworzy cache i zwraca opis tego, co wtyczka realnie wnosi
+pub fn build(sh: &mut state::Shell, e: Installed) -> string is
+    if e.kind == "completion" is return "uzupełnienia włączone (działają od następnej linii)" end
+    if e.kind == "framework" is return "pobrano; frameworki zsh nie są ładowane przez hsh" end
+    let file: string = entry_file(sh, e)
+    if file == "" is return "pobrano, ale nie znaleziono pliku do załadowania" end
+    if e.kind == "theme" is
+        if !has_zsh(sh) is return "pobrano; motyw zsh wymaga zsh w PATH" end
+        return "motyw gotowy: hsh-store theme " + e.name
+    end
+    let r: Report = inspect(sh, file)
+    sys::mkdirs(root(sh) + "/cache")
+    sys::write_private(cache_path(sh, e.name), r.code)
+    let mut msg: string = "aliasy: " + to_string(r.aliases) + ", funkcje: " + to_string(r.functions)
+    if r.widgets > 0 is msg = msg + "; widgety ZLE: " + to_string(r.widgets) end
+    if r.note != "" is msg = msg + "; " + r.note end
+    return msg
+end
+
+;; zwraca (komunikat, czy się udało)
+pub fn install(sh: &mut state::Shell, it: Item) -> (string, bool) is
+    let src: Source = source_of(it.url)
+    if src.err != "" is return (src.err, false) end
+    let name: string = it.name.replace("\t", " ").trim()
+    if !safe_part(name) && !name.contains("/") is return ("zła nazwa: " + it.name, false) end
+    let mut err: string = clone(sh, src)
+    if err != "" is return (err, false) end
+    if it.kind == "theme" && src.clone.ends_with("/ohmyzsh/ohmyzsh") is err = "" end
+    let mut dir: string = src.dir
+    if src.sub != "" is dir = dir + "/" + src.sub end
+    let mut st: Store = load(sh)
+    let e: Installed = Installed { name: name, kind: it.kind, enabled: true, url: it.url, dir: dir }
+    let at: int = find(st, name)
+    if at >= 0 is st.list[at] = e else is st.list.push(e) end
+    save(sh, st)
+    return (name + ": " + build(sh, e), true)
+end
+
+pub fn set_enabled(sh: &mut state::Shell, name: string, on: bool) -> (string, bool) is
+    let mut st: Store = load(sh)
+    let at: int = find(st, name)
+    if at < 0 is return (name + ": nie jest zainstalowane", false) end
+    let mut e: Installed = st.list[at]
+    e.enabled = on
+    st.list[at] = e
+    if !on && st.theme == name is st.theme = "" end
+    save(sh, st)
+    if on is return (name + " włączone: " + build(sh, e), true) end
+    return (name + " wyłączone (w bieżącej sesji zostaje do restartu)", true)
+end
+
+pub fn remove(sh: &mut state::Shell, name: string) -> (string, bool) is
+    let mut st: Store = load(sh)
+    let at: int = find(st, name)
+    if at < 0 is return (name + ": nie jest zainstalowane", false) end
+    let gone: Installed = st.list[at]
+    let mut keep: [Installed] = []
+    let mut shared: bool = false
+    let parts: [string] = gone.dir.split("/")
+    let mut i: int = 0
+    while i < st.list.len() is
+        if i != at is
+            keep.push(st.list[i])
+            let p: [string] = st.list[i].dir.split("/")
+            if p.len() > 1 && parts.len() > 1 && p[1] == parts[1] is shared = true end
+        end
+        i += 1
+    end
+    st.list = keep
+    if st.theme == name is st.theme = "" end
+    save(sh, st)
+    ;; kasujemy tylko własny klon `repos/<nazwa>`
+    if !shared && parts.len() > 1 && parts[0] == "repos" && safe_part(parts[1]) is
+        exec_quiet(["rm", "-rf", "--", root(sh) + "/repos/" + parts[1]], "/dev/null")
+    end
+    exec_quiet(["rm", "-f", "--", cache_path(sh, name)], "/dev/null")
+    return (name + " usunięte", true)
+end
+
+pub fn update(sh: &mut state::Shell, name: string) -> (string, bool) is
+    let st: Store = load(sh)
+    let at: int = find(st, name)
+    if at < 0 is return (name + ": nie jest zainstalowane", false) end
+    let e: Installed = st.list[at]
+    let parts: [string] = e.dir.split("/")
+    if parts.len() < 2 is return (name + ": uszkodzony wpis", false) end
+    let err: string = git(sh, ["-C", root(sh) + "/repos/" + parts[1], "pull", "--ff-only", "--depth", "1", "-q"])
+    if err != "" is return (name + ": " + err, false) end
+    return (name + ": " + build(sh, e), true)
+end
+
+pub fn set_theme(sh: &mut state::Shell, name: string) -> (string, bool) is
+    let mut st: Store = load(sh)
+    if name == "off" || name == "" is
+        st.theme = ""
+        save(sh, st)
+        state::set(sh, "HSH_ZSH_THEME", "")
+        return ("przywrócono prompt hsh", true)
+    end
+    let at: int = find(st, name)
+    if at < 0 || st.list[at].kind != "theme" is return (name + ": nie ma takiego zainstalowanego motywu", false) end
+    if !has_zsh(sh) is return ("motywy zsh wymagają zsh w PATH", false) end
+    st.theme = name
+    save(sh, st)
+    activate_theme(sh, st.list[at])
+    return ("motyw: " + name, true)
+end
+
+fn activate_theme(sh: &mut state::Shell, e: Installed) is
+    let file: string = entry_file(sh, e)
+    if file == "" is return end
+    let mut call: string = zsh_cmd(sh) + sq(script(sh, "prompt")) + " " + sq(file) + " " + sq(dir_of(file))
+    let omz: string = omz_dir(sh)
+    if omz != "" is call = "ZSH=" + sq(omz) + " " + call end
+    state::set(sh, "HSH_ZSH_THEME", call)
+end
+
+;; prompt z motywu zsh; "" = użyj promptu hsh
+pub fn theme_prompt(sh: &mut state::Shell, last: int) -> string is
+    let call: string = state::get(sh, "HSH_ZSH_THEME")
+    if call == "" is return "" end
+    let status: int = sh.status
+    let cmdsub: int = sh.cmdsub_status
+    let out: string = run::capture(sh, call + " " + to_string(last) + " </dev/null 2>/dev/null")
+    sh.status = status
+    sh.cmdsub_status = cmdsub
+    sh.abort = false
+    return out + ""
+end
+
+pub fn load_enabled(sh: &mut state::Shell) is
+    let st: Store = load(sh)
+    state::set(sh, "HSH_ZSH_THEME", "")
+    let mut i: int = 0
+    while i < st.list.len() is
+        let e: Installed = st.list[i]
+        i += 1
+        if !e.enabled is continue end
+        if e.kind == "theme" is
+            if st.theme == e.name && has_zsh(sh) is activate_theme(sh, e) end
+            continue
+        end
+        let cache: string = cache_path(sh, e.name)
+        if e.kind == "plugin" && sys::is_file(cache) is
+            builtins::source_path(sh, cache)
+            sh.status = 0
+            sh.abort = false
+        end
+    end
+end
+
+;; ── `hsh-zsh`: funkcja wtyczki w zsh, z powrotem katalogu i zmiennych ──────
+
+pub fn call_zsh(sh: &mut state::Shell, argv: [string]) is
+    if argv.len() < 4 is
+        state::report(sh, "hsh-zsh: użycie: hsh-zsh PLIK KATALOG FUNKCJA [argumenty]")
+        sh.status = 2
+        return
+    end
+    let back: string = root(sh) + "/cache/.bridge." + to_string(sys::current_pid())
+    sys::mkdirs(root(sh) + "/cache")
+    sys::write_private(back, "")
+    let mut q: [string] = ["HSH_BRIDGE_OUT=" + sq(back), zsh_cmd(sh) + sq(script(sh, "call"))]
+    let mut i: int = 1
+    while i < argv.len() is
+        q.push(sq(argv[i]))
+        i += 1
+    end
+    run::run_source(sh, q.join(" "))
+    let status: int = sh.status
+    let recs: [string] = sys::read_file(back).split(sys::chr(30))
+    exec_quiet(["rm", "-f", "--", back], "/dev/null")
+    i = 0
+    while i < recs.len() is
+        let f: [string] = recs[i].split(sys::chr(31))
+        i += 1
+        if f.len() == 2 && f[0] == "C" && f[1] != sys::cwd() && sys::is_dir(f[1]) is
+            builtins::run_builtin(sh, ["cd", f[1]])
+        elsif f.len() == 3 && f[0] == "E" && good_name(f[1]) is
+            state::export_var(sh, f[1], f[2])
+        end
+    end
+    sh.status = status
+end
+
+;; ── listy dla silnika edycji linii ─────────────────────────────────────────
+
+pub struct Lists is
+    pub plugins: string
+    pub fpath: string
+    pub theme: string
+    pub omz: string
+end
+
+pub fn engine_lists(sh: &mut state::Shell) -> Lists is
+    let st: Store = load(sh)
+    let mut files: [string] = []
+    let mut last: [string] = []
+    let mut dirs: [string] = []
+    let mut theme: string = ""
+    let mut omz: bool = false
+    let mut i: int = 0
+    while i < st.list.len() is
+        let e: Installed = st.list[i]
+        i += 1
+        if !e.enabled || e.kind == "framework" is continue end
+        if e.kind == "theme" is
+            if st.theme == e.name is
+                theme = entry_file(sh, e)
+                if e.url.contains("ohmyzsh/ohmyzsh") is omz = true end
+            end
+            continue
+        end
+        if e.url.contains("ohmyzsh/ohmyzsh") is omz = true end
+        let full: string = root(sh) + "/" + e.dir
+        if sys::is_dir(full) is
+            dirs.push(full)
+            if sys::is_dir(full + "/src") is dirs.push(full + "/src") end
+            if sys::is_dir(full + "/functions") is dirs.push(full + "/functions") end
+        end
+        if e.kind != "plugin" is continue end
+        let file: string = entry_file(sh, e)
+        if file == "" is continue end
+        ;; podświetlanie opakowuje wszystkie widgety, więc ładuje się na końcu
+        if e.name.contains("syntax-highlighting") is last.push(file) else is files.push(file) end
+    end
+    i = 0
+    while i < last.len() is
+        files.push(last[i])
+        i += 1
+    end
+    let mut lib: string = ""
+    if omz is lib = omz_dir(sh) end
+    return Lists { plugins: files.join("\n"), fpath: dirs.join("\n"), theme: theme, omz: lib }
+end
