@@ -12,6 +12,9 @@ mod check
 mod builtins
 mod complete
 mod config
+mod startup
+mod engine
+mod plugins
 mod history
 mod security
 mod theme
@@ -64,22 +67,26 @@ fn prompt_text(sh: &mut state::Shell, duration: int, git: git_info::GitInfo) -> 
     let mut depth: int = 0
     let d: string = state::get(sh, "HSH_DEPTH")
     if state::is_number(d) is depth = d.parse_int() - 1 end
+    let mut zsh: string = ""
+    if sh.editor == "hsh" is zsh = plugins::theme_prompt(sh, sh.status) end
+    if zsh != "" is return zsh end
+    if sh.prompt_format != "" is
+        let mut venv: string = state::get(sh, "VIRTUAL_ENV")
+        if venv != "" is
+            let parts: [string] = venv.split("/")
+            venv = "(" + parts[parts.len() - 1] + ") "
+        end
+        return prompt::format_prompt(sh.prompt_format, sys::cwd(), state::get(sh, "HOME"), sh.status, duration,
+                                     depth, sh.jobs.len(), venv, state::get(sh, "USER"), sys::host_name(),
+                                     git, theme::theme_by_name(sh.theme_name))
+    end
     return prompt::build_prompt(sys::cwd(), state::get(sh, "HOME"), sh.status, duration,
                                 depth, git, theme::theme_by_name(sh.theme_name))
 end
 
-fn interactive(sh: &mut state::Shell) is
+fn interactive(sh: &mut state::Shell, rcfile: string, norc: bool) is
     let home: string = state::get(sh, "HOME")
-    let rc: string = home + "/.hshrc"
-    config::ensure_hshrc_exists(rc)
     sh.interactive = true
-    let cfg: config::HshConfig = config::load_hshrc(sh, rc)
-    sh.theme_name = cfg.default_theme
-    sh.errexit = cfg.errexit
-    sh.xtrace = cfg.xtrace
-    sh.nounset = cfg.nounset
-    sh.confirm_dangerous = cfg.confirm_dangerous
-    sh.denied = cfg.deny_commands
 
     let tty: bool = sys::isatty(0) && sys::isatty(2)
     if tty is
@@ -96,6 +103,11 @@ fn interactive(sh: &mut state::Shell) is
         run::motd(sh)
     end
 
+    ;; konfiguracja po przejęciu terminala: hooki i wtyczki mogą uruchamiać programy
+    let mut cfg: config::HshConfig = config::config_default()
+    sh.autocd = true
+    if !norc is cfg = startup::rc(sh, rcfile) end
+
     sh.history_path = home + "/.hsh_history"
     history::migrate(home)
     sys::hist_trim(sh.history_path, cfg.history_limit)
@@ -108,7 +120,6 @@ fn interactive(sh: &mut state::Shell) is
         hp::history_add(&mut ed, past[h])
         h += 1
     end
-    sh.edit_vi = cfg.edit_vi
     let mut painted: string = sh.theme_name
     let th: theme::Theme = theme::theme_by_name(sh.theme_name)
     ed.colors.cmd_ok = th.cmd_ok_color
@@ -123,6 +134,9 @@ fn interactive(sh: &mut state::Shell) is
     let mut duration: int = -1
     let mut pending: string = ""
     let mut git: git_info::Watch = git_info::new_watch()
+    let mut eng: engine::Engine = engine::none()
+    let mut owed: bool = false          ;; silnik czeka na odpowiedź po poleceniu
+    let mut broken: string = ""         ;; po awarii silnika: edytor hsh do zmiany wtyczek
     while sh.running is
         sh.abort = false
         sh.brk = 0
@@ -130,86 +144,154 @@ fn interactive(sh: &mut state::Shell) is
         sh.ret = false
         builtins::reap(sh, true)
         sys::flush()
-
-        let key: string = state::get(sh, "PATH") + "#" + to_string(sh.anames.len()) + "#" + to_string(sh.funcs.len())
-        if tty && key != cache_key is
-            ed.commands = complete::commands(sh)
-            cache_key = key
+        if pending == "" is
+            let none: [string] = []
+            run::run_hook(sh, "precmd", none)
+            sys::flush()
+            if !sh.running is break end
         end
 
-        let mut ptext: string = "> "
-        if pending == "" && tty is
+        ;; silnik zsh (wtyczki, motywy, uzupełnienia) albo edytor hsh
+        let mut text: string = ""
+        let mut got: bool = false
+        if tty && pending == "" is
+            let sig: string = engine::signature(sh)
+            let want: bool = sig != broken && engine::wanted(sh)
+            if eng.up && (!want || eng.sig != sig) is
+                engine::stop(sh, &mut eng)
+                owed = false
+            end
+            if want && !eng.up is eng = engine::start(sh) end
+        end
+        if eng.up is
             git_info::refresh(&mut git, 120)
-            ptext = safe_prompt(sh, duration, git_info::current(&mut git))
-        end
-        ed.vi = sh.edit_vi
-        if painted != sh.theme_name is
-            painted = sh.theme_name
-            let now: theme::Theme = theme::theme_by_name(painted)
-            ed.colors.cmd_ok = now.cmd_ok_color
-            ed.colors.cmd_err = now.cmd_err_color
-            ed.colors.flag = now.flag_color
-            ed.colors.str = now.string_color
-            ed.colors.var = now.var_color
-            ed.colors.op = now.op_color
-            ed.colors.hint = now.hint_color
-        end
-        ed.watch_fd = -1
-        if pending == "" && tty is ed.watch_fd = git.fd end
-        hp::begin(&mut ed, ptext)
-        let mut ev: string = ""
-        while true is
-            ev = hp::next(&mut ed)
-            if ev == "wake" is
-                ;; git skończył po narysowaniu promptu: odśwież w miejscu
-                if git_info::pump(&mut git) is
-                    ed.watch_fd = -1
-                    hp::set_prompt(&mut ed, safe_prompt(sh, duration, git_info::current(&mut git)))
+            let ptext: string = safe_prompt(sh, duration, git_info::current(&mut git))
+            if owed is
+                engine::give_back(&mut eng)
+                engine::send(&mut eng, engine::sync(sh, &mut eng, ptext))
+                owed = false
+            end
+            let mut eof: bool = false
+            while !got && !eof is
+                let msg: string = engine::read(&mut eng)
+                if msg == "" is
+                    broken = eng.sig
+                    engine::stop(sh, &mut eng)
+                    sys::err_line("\nhsh: silnik zsh zakończył się błędem - wracam do edytora hsh (hsh-store pozwala wyłączyć wtyczkę)")
+                    break
                 end
-                continue
+                let kind: string = msg[0..1]
+                let mut rest: string = ""
+                if msg.len() > 2 is rest = msg[2..msg.len()] end
+                if kind == "H" is
+                    engine::send(&mut eng, engine::sync(sh, &mut eng, ptext))
+                elsif kind == "C" is
+                    let mut more: string = "0"
+                    if run::parse_safe(rest).incomplete is more = "1" end
+                    engine::send(&mut eng, "_hsh_more=" + more)
+                elsif kind == "T" is
+                    engine::send(&mut eng, engine::candidates(sh, rest))
+                elsif kind == "D" is eof = true
+                elsif kind == "R" is
+                    engine::take(sh, &mut eng)
+                    owed = true
+                    let cut: int = rest.index_of("\x1f")
+                    if cut >= 0 is
+                        ;; widgety (np. skoki po katalogach) mogły zmienić katalog
+                        let there: string = rest[0..cut]
+                        if there != sys::cwd() && sys::is_dir(there) is builtins::run_builtin(sh, ["cd", there]) end
+                        text = rest[cut + 1..rest.len()]
+                    end
+                    got = true
+                end
             end
-            if ev != "tab" is break end
-            let mut hold: Safe = Safe { text: "", done: no_completion() }
-            let line: string = ed.buf[0..ed.cur]
-            let words: [string] = ed.commands
-            let e = recover::run(|| is
-                hold.done = complete::complete(sh, line, words)
-            end)
-            if to_string(e) == "" is
-                let c: complete::Result = hold.done
-                hp::complete_described(&mut ed, c.start, c.items, c.descs)
-            end
+            if eof is break end
+            if !got is continue end
+            sys::take_signal(2)
         end
-        sys::take_signal(2)
+        if !got is
+            let key: string = state::get(sh, "PATH") + "#" + to_string(sh.anames.len()) + "#" + to_string(sh.funcs.len())
+            if tty && key != cache_key is
+                ed.commands = complete::commands(sh)
+                cache_key = key
+            end
 
-        if ev == "interrupt" is
-            pending = ""
-            sh.status = 130
-            continue
-        end
-        if ev == "eof" is
-            if pending != "" is
-                check::report("hsh", pending, run::parse_safe(pending))
+            let mut ptext: string = "> "
+            if pending == "" && tty is
+                git_info::refresh(&mut git, 120)
+                ptext = safe_prompt(sh, duration, git_info::current(&mut git))
+            end
+            ed.vi = sh.edit_vi
+            if painted != sh.theme_name is
+                painted = sh.theme_name
+                let now: theme::Theme = theme::theme_by_name(painted)
+                ed.colors.cmd_ok = now.cmd_ok_color
+                ed.colors.cmd_err = now.cmd_err_color
+                ed.colors.flag = now.flag_color
+                ed.colors.str = now.string_color
+                ed.colors.var = now.var_color
+                ed.colors.op = now.op_color
+                ed.colors.hint = now.hint_color
+            end
+            ed.watch_fd = -1
+            if pending == "" && tty is ed.watch_fd = git.fd end
+            hp::begin(&mut ed, ptext)
+            let mut ev: string = ""
+            while true is
+                ev = hp::next(&mut ed)
+                if ev == "wake" is
+                    ;; git skończył po narysowaniu promptu: odśwież w miejscu
+                    if git_info::pump(&mut git) is
+                        ed.watch_fd = -1
+                        hp::set_prompt(&mut ed, safe_prompt(sh, duration, git_info::current(&mut git)))
+                    end
+                    continue
+                end
+                if ev != "tab" is break end
+                let mut hold: Safe = Safe { text: "", done: no_completion() }
+                let line: string = ed.buf[0..ed.cur]
+                let words: [string] = ed.commands
+                let e = recover::run(|| is
+                    hold.done = complete::complete(sh, line, words)
+                end)
+                if to_string(e) == "" is
+                    let c: complete::Result = hold.done
+                    hp::complete_described(&mut ed, c.start, c.items, c.descs)
+                end
+            end
+            sys::take_signal(2)
+
+            if ev == "interrupt" is
                 pending = ""
-                sh.status = 2
+                sh.status = 130
                 continue
             end
-            if tty is sys::out("exit\n") end
-            break
-        end
+            if ev == "eof" is
+                if pending != "" is
+                    check::report("hsh", pending, run::parse_safe(pending))
+                    pending = ""
+                    sh.status = 2
+                    continue
+                end
+                if tty is sys::out("exit\n") end
+                break
+            end
 
-        let mut text: string = ed.buf
-        if pending != "" is text = pending + "\n" + text end
-        ;; rozwinięcie historii: !! / !prefiks
-        if pending == "" && text.starts_with("!") && text.len() > 1 && text[1..2] != " " is
-            let expanded: string = history_expand(&mut ed, text)
-            if expanded == "" is
+            text = ed.buf
+            if pending != "" is text = pending + "\n" + text end
+        end
+        ;; rozwinięcie historii: `!!`, `!$` w dowolnym miejscu, `!prefiks` na początku
+        if pending == "" && text.contains("!") is
+            let (expanded, ok) = history_expand(&mut ed, text)
+            if !ok is
                 sys::err_line("hsh: " + text + ": brak w historii")
                 sh.status = 1
                 continue
             end
-            text = expanded
-            sys::out(text + "\n")
+            if expanded != text is
+                text = expanded
+                sys::out(text + "\n")
+            end
         end
         let p: parse::Parsed = run::parse_safe(text)
         if p.incomplete is
@@ -219,9 +301,12 @@ fn interactive(sh: &mut state::Shell) is
         pending = ""
         if text.trim() == "" is continue end
 
-        hp::history_add(&mut ed, text)
-        history::append(sh.history_path, text.trim(), __builtin_time_now_unix())
-        security::audit_log(text.trim(), home, __builtin_time_now_unix())
+        ;; spacja na początku: polecenie nie trafia do historii ani do logu
+        if !(sh.ignore_space && text.starts_with(" ")) is
+            hp::history_add(&mut ed, text)
+            history::append(sh.history_path, text.trim(), __builtin_time_now_unix())
+            if sh.audit is security::audit_log(text.trim(), home, __builtin_time_now_unix()) end
+        end
 
         if p.err != "" is
             check::report("hsh", text, p)
@@ -238,11 +323,15 @@ fn interactive(sh: &mut state::Shell) is
             end
             sh.approved = true
         end
+        let line_arg: [string] = [text.trim()]
+        run::run_hook(sh, "preexec", line_arg)
+        sys::flush()
         let t0: int = sys::now_ms()
         run::run_guarded(sh, p.root)
         duration = sys::now_ms() - t0
         if duration < 1000 is duration = -1 end
     end
+    engine::stop(sh, &mut eng)
     let mut i: int = 0
     while i < sh.jobs.len() is
         sys::kill(0 - sh.jobs[i].pgid, 1)     ;; SIGHUP + CONT, żeby nie zostawiać zatrzymanych
@@ -253,20 +342,65 @@ fn interactive(sh: &mut state::Shell) is
     sys::exit_now(sh.status)
 end
 
-fn history_expand(ed: &mut hp::Editor, text: string) -> string is
-    let mut want: string = text[1..text.len()]
-    let mut tail: string = ""
-    let sp: int = want.index_of(" ")
-    if sp >= 0 is
-        tail = want[sp..want.len()]
-        want = want[0..sp]
+fn last_word(line: string) -> string is
+    let words: [string] = line.trim().split(" ")
+    return words[words.len() - 1]
+end
+
+;; (wynik, czy się udało); w apostrofach i po `\` nic nie rozwijamy
+fn history_expand(ed: &mut hp::Editor, text: string) -> (string, bool) is
+    let count: int = ed.history.len()
+    let mut src: string = text
+    if src.starts_with("!") && src.len() > 1 && src[1..2] != " " && src[1..2] != "!" && src[1..2] != "$" && src[1..2] != "=" && src[1..2] != "(" is
+        let mut want: string = src[1..src.len()]
+        let mut tail: string = ""
+        let sp: int = want.index_of(" ")
+        if sp >= 0 is
+            tail = want[sp..want.len()]
+            want = want[0..sp]
+        end
+        let mut i: int = count - 1
+        while i >= 0 && !ed.history[i].starts_with(want) is i -= 1 end
+        if i < 0 is return (text, false) end
+        src = ed.history[i] + tail
     end
-    let mut i: int = ed.history.len() - 1
-    while i >= 0 is
-        if want == "!" || ed.history[i].starts_with(want) is return ed.history[i] + tail end
-        i -= 1
+    if !src.contains("!!") && !src.contains("!$") is return (src, true) end
+    let mut out: string = ""
+    let mut single: bool = false
+    let mut double: bool = false
+    let mut i: int = 0
+    let n: int = src.len()
+    while i < n is
+        let c: string = src[i..i + 1]
+        if c == "\\" && !single && i + 1 < n is
+            out = out + src[i..i + 2]
+            i += 2
+            continue
+        end
+        if c == "'" && !double is single = !single end
+        if c == "\"" && !single is double = !double end
+        if c == "!" && !single && i + 1 < n && (src[i + 1..i + 2] == "!" || src[i + 1..i + 2] == "$") && !(i > 0 && src[i - 1..i] == "$") is
+            if count == 0 is return (text, false) end
+            if src[i + 1..i + 2] == "!" is out = out + ed.history[count - 1]
+            else is out = out + last_word(ed.history[count - 1]) end
+            i += 2
+            continue
+        end
+        out = out + c
+        i += 1
     end
-    return ""
+    return (out, true)
+end
+
+fn usage() is
+    writeln("użycie: hsh [opcje] [-c 'polecenie' [nazwa args...]] [skrypt [args...]]")
+    writeln("  -l, --login     powłoka logowania (/etc/profile, ~/.profile)")
+    writeln("  -i              tryb interaktywny (czyta ~/.hshrc)")
+    writeln("  -c POLECENIE    wykonaj polecenie")
+    writeln("  -s              czytaj polecenia ze standardowego wejścia")
+    writeln("  -e -u -x -f     jak `set`; -o NAZWA")
+    writeln("  -n, --check     sprawdź składnię")
+    writeln("  --norc --noprofile --rcfile PLIK --restricted --version")
 end
 
 fn main() is
@@ -278,57 +412,116 @@ fn main() is
     sys::setenv("HSH_DEPTH", to_string(depth))
 
     let mut at: int = 1
-    let mut command: string = ""
     let mut has_command: bool = false
+    let mut from_stdin: bool = false
     let mut check_only: bool = false
+    let mut force_interactive: bool = false
+    ;; `-hsh` w argv[0] ustawiają login, sshd i tmux
+    let mut login: bool = argv.len() > 0 && argv[0].starts_with("-")
+    let mut norc: bool = false
+    let mut noprofile: bool = false
+    let mut rcfile: string = ""
     while at < argv.len() is
         let a: string = argv[at]
-        if a == "--version" is
-            writeln("hsh v0.6 (H# edition 2027)")
-            return
-        elsif a == "--help" is
-            writeln("użycie: hsh [-n|--check] [-e] [-u] [-x] [--restricted] [-c 'polecenie' [nazwa args...]] [skrypt [args...]]")
-            return
-        elsif a == "--restricted" is
-            sh.restricted = true
-            sh.ro.push("PATH")
-        elsif a == "-n" || a == "--check" is
-            check_only = true
-        elsif a == "-e" is
-            sh.errexit = true
-        elsif a == "-u" is
-            sh.nounset = true
-        elsif a == "-x" is
-            sh.xtrace = true
-        elsif a == "-c" is
-            if at + 1 >= argv.len() is
-                sys::err_line("hsh: -c: brak polecenia")
-                sys::exit_now(2)
-            end
-            command = argv[at + 1]
-            has_command = true
-            at += 2
-            break
-        else is
+        if a == "--" || a == "-" is
+            at += 1
             break
         end
+        if a.len() < 2 || (!a.starts_with("-") && !a.starts_with("+")) is break end
         at += 1
+        if a.starts_with("--") is
+            if a == "--version" is
+                writeln("hsh v0.7 (H# edition 2027)")
+                return
+            elsif a == "--help" is
+                usage()
+                return
+            elsif a == "--restricted" is
+                sh.restricted = true
+                sh.ro.push("PATH")
+            elsif a == "--check" is check_only = true
+            elsif a == "--login" is login = true
+            elsif a == "--norc" is norc = true
+            elsif a == "--noprofile" is noprofile = true
+            elsif a == "--posix" is
+                ;; hsh nie ma osobnego trybu POSIX
+                continue
+            elsif a == "--rcfile" && at < argv.len() is
+                rcfile = argv[at]
+                at += 1
+            else is
+                sys::err_line("hsh: nieznana opcja " + a)
+                sys::exit_now(2)
+            end
+            continue
+        end
+        let on: bool = a.starts_with("-")
+        let mut k: int = 1
+        while k < a.len() is
+            let f: string = a[k..k + 1]
+            k += 1
+            if f == "c" is has_command = true
+            elsif f == "s" is from_stdin = true
+            elsif f == "l" is login = true
+            elsif f == "i" is force_interactive = true
+            elsif f == "n" is check_only = true
+            elsif f == "e" is sh.errexit = on
+            elsif f == "u" is sh.nounset = on
+            elsif f == "x" is sh.xtrace = on
+            elsif f == "f" is sh.noglob = on
+            elsif f == "o" && at < argv.len() is
+                let name: string = argv[at]
+                at += 1
+                if name == "errexit" is sh.errexit = on
+                elsif name == "nounset" is sh.nounset = on
+                elsif name == "xtrace" is sh.xtrace = on
+                elsif name == "pipefail" is sh.pipefail = on
+                elsif name == "noglob" is sh.noglob = on
+                elsif name == "noclobber" is sh.noclobber = on
+                elsif name != "posix" is
+                    sys::err_line("hsh: -o: nieznana opcja " + name)
+                    sys::exit_now(2)
+                end
+            else is
+                sys::err_line("hsh: nieznana opcja -" + f)
+                sys::exit_now(2)
+            end
+        end
     end
 
+    sh.login = login
+    let mut command: string = ""
+    if has_command is
+        if at >= argv.len() is
+            sys::err_line("hsh: -c: brak polecenia")
+            sys::exit_now(2)
+        end
+        command = argv[at]
+        at += 1
+    end
     let mut rest: [string] = []
     while at < argv.len() is
         rest.push(argv[at])
         at += 1
     end
 
+    if login && !noprofile && !check_only is startup::login(&mut sh) end
+
     if has_command is
         if rest.len() > 0 is
             sh.arg0 = rest[0]
             sh.args = rest[1..rest.len()]
         end
+        ;; `$SHELL -ic` narzędzi i edytorów: aliasy i funkcje z konfiguracji, bez edytora linii
+        if force_interactive && !check_only is
+            sh.interactive = true
+            if !norc is
+                let _cfg = startup::rc(&mut sh, rcfile)
+            end
+        end
         run_and_exit(&mut sh, "-c", command, check_only)
     end
-    if rest.len() > 0 is
+    if rest.len() > 0 && !from_stdin is
         let (text, ok) = read_file(rest[0])
         if !ok is
             sys::err_line("hsh: " + rest[0] + ": nie można odczytać")
@@ -338,8 +531,9 @@ fn main() is
         sh.args = rest[1..rest.len()]
         run_and_exit(&mut sh, rest[0], text, check_only)
     end
-    if check_only || !sys::isatty(0) is
+    if from_stdin is sh.args = rest end
+    if check_only || (!force_interactive && !sys::isatty(0)) is
         run_and_exit(&mut sh, "stdin", sys::read_all(0), check_only)
     end
-    interactive(&mut sh)
+    interactive(&mut sh, rcfile, norc)
 end
