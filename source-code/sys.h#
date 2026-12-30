@@ -70,6 +70,15 @@ extern static [c] is
     fn umask_c(m: i32) -> i32 = "{ mode_t old = umask(m < 0 ? 0 : m); if (m < 0) umask(old); return old; }"
     fn rlimit_c(res: i32, hard: i32) -> int = "{ struct rlimit r; int w[] = {RLIMIT_CORE, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_MEMLOCK, RLIMIT_RSS, RLIMIT_NOFILE, RLIMIT_STACK, RLIMIT_CPU, RLIMIT_NPROC, RLIMIT_AS}; if (getrlimit((__rlimit_resource_t)w[res], &r) != 0) return -2; rlim_t v = hard ? r.rlim_max : r.rlim_cur; return v == RLIM_INFINITY ? -1 : (long long)v; }"
     fn setrlimit_c(res: i32, soft: i32, hard: i32, v: int) -> i32 = "{ struct rlimit r; int w[] = {RLIMIT_CORE, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_MEMLOCK, RLIMIT_RSS, RLIMIT_NOFILE, RLIMIT_STACK, RLIMIT_CPU, RLIMIT_NPROC, RLIMIT_AS}; if (getrlimit((__rlimit_resource_t)w[res], &r) != 0) return 0; rlim_t x = v < 0 ? RLIM_INFINITY : (rlim_t)v; if (soft) r.rlim_cur = x; if (hard) r.rlim_max = x; return setrlimit((__rlimit_resource_t)w[res], &r) == 0; }"
+    ;; plik z prawami 0600 (także gdy już istniał z szerszymi)
+    fn write_private_c(path: string, text: string) -> i32 = "{ int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600); if (fd < 0) return 0; fchmod(fd, 0600); size_t n = strlen(text), o = 0; while (o < n) { ssize_t w = write(fd, text + o, n - o); if (w <= 0) break; o += w; } close(fd); return o == n; }"
+    fn chmod_c(path: string, mode: i32) = "chmod(path, mode)"
+    fn mkdirs_c(path: string) -> i32 = "{ char b[4200]; snprintf(b, sizeof b, \"%s\", path); for (char* p = b + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(b, 0700); *p = '/'; } return mkdir(b, 0700) == 0 || errno == EEXIST; }"
+    ;; czasy CPU (ms) powłoki i zakończonych dzieci: 0 = user, 1 = sys
+    fn cpu_ms_c(which: i32) -> int = "{ struct rusage a, b; getrusage(RUSAGE_SELF, &a); getrusage(RUSAGE_CHILDREN, &b); struct timeval x = which ? a.ru_stime : a.ru_utime, y = which ? b.ru_stime : b.ru_utime; return (long long)(x.tv_sec + y.tv_sec) * 1000 + (x.tv_usec + y.tv_usec) / 1000; }"
+
+    fn rows_c() -> i32 = "{ struct winsize w; if (ioctl(1, TIOCGWINSZ, &w) < 0 || w.ws_row == 0) return 24; return w.ws_row; }"
+
     fn fork_c() -> i32 = "fork()"
     fn exit_c(code: i32) = "_exit(code)"
     fn execvp_c(argv: ptr) -> i32 = "{ char** a = (char**)argv; execvp(a[0], a); return errno; }"
@@ -82,10 +91,13 @@ extern static [c] is
     fn close_c(fd: i32) -> i32 = "close(fd)"
     fn memfile_c(body: string) -> i32 = "{ char t[] = \"/tmp/hsh.XXXXXX\"; int fd = mkstemp(t); if (fd < 0) return -1; unlink(t); size_t n = strlen(body); size_t o = 0; while (o < n) { ssize_t w = write(fd, body + o, n - o); if (w <= 0) break; o += w; } lseek(fd, 0, SEEK_SET); return fd; }"
     fn write_c(fd: i32, s: string) = "{ size_t n = strlen(s), o = 0; fflush(NULL); while (o < n) { ssize_t w = write(fd, s + o, n - o); if (w <= 0) break; o += w; } }"
-    fn read_all_c(fd: i32) -> string = "{ static char* b = 0; static size_t cap = 0; size_t n = 0; for (;;) { if (n + 4097 > cap) { cap = cap * 2 + 8192; b = (char*)realloc(b, cap); } ssize_t r = read(fd, b + n, 4096); if (r < 0 && errno == EINTR) continue; if (r <= 0) break; n += r; } b[n] = 0; return b; }"
+    fn read_all_c(fd: i32) -> string = "{ static char* b = 0; static size_t cap = 0; size_t n = 0; for (;;) { if (n + 4097 > cap) { cap = cap * 2 + 8192; b = (char*)realloc(b, cap); } ssize_t r = read(fd, b + n, 4096); if (r < 0 && errno == EINTR) continue; if (r <= 0) break; n += r; } b[n] = 0; return strndup(b, n); }"
     fn read_byte_c(fd: i32) -> i32 = "{ unsigned char c; ssize_t r; do { r = read(fd, &c, 1); } while (r < 0 && errno == EINTR); return r == 1 ? c : -1; }"
     fn ready_c(fd: i32, ms: i32) -> i32 = "{ struct pollfd p; p.fd = fd; p.events = POLLIN; p.revents = 0; return poll(&p, 1, ms) > 0 ? 1 : 0; }"
     fn chr_c(c: i32) -> string = "{ static char b[2]; b[0] = (char)c; b[1] = 0; return b; }"
+    fn read_record_c(fd: i32) -> string = "{ static char* b = 0; static size_t cap = 0; size_t n = 0; for (;;) { char c; ssize_t r = read(fd, &c, 1); if (r < 0 && errno == EINTR) continue; if (r <= 0) return strdup(\"\"); if (c == 30) break; if (n + 2 > cap) { cap = cap * 2 + 256; b = (char*)realloc(b, cap); } b[n++] = c; } return n ? strndup(b, n) : strdup(\"\"); }"
+    fn count_lines_c(s: string) -> int = "{ long long n = 0; for (; *s; s++) if (*s == '\\n') n++; return n; }"
+    fn line_cursor_c(s: string, next: i32) -> string = "{ static const char* p = 0; if (!next) { p = s; return \"\"; } const char* e = p; while (*e && *e != '\\n') e++; char* l = strndup(p, e - p); p = *e ? e + 1 : e; return l; }"
     fn ord_c(s: string, i: int) -> i32 = "(unsigned char)s[i]"
 
     fn isatty_c(fd: i32) -> i32 = "isatty(fd)"
@@ -284,3 +296,52 @@ pub fn cloexec(fd: int) is cloexec_c(fd) end
 pub fn alarm(seconds: int) is alarm_c(seconds) end
 pub fn read_chunk(fd: int) -> string is return chunk_c(fd) end
 pub fn now_ms() -> int is return now_ms_c() end
+
+pub fn read_file(path: string) -> string is
+    let fd: int = open_read(path)
+    if fd < 0 is return "" end
+    let text: string = read_all(fd)
+    close(fd)
+    return text
+end
+
+pub fn write_private(path: string, text: string) -> bool is return write_private_c(path, text) == 1 end
+pub fn chmod(path: string, mode: int) is chmod_c(path, mode) end
+pub fn mkdirs(path: string) -> bool is return mkdirs_c(path) == 1 end
+pub fn cpu_ms(system: bool) -> int is
+    let mut w: int = 0
+    if system is w = 1 end
+    return cpu_ms_c(w)
+end
+
+pub fn is_digits(s: string) -> bool is
+    if s.len() == 0 || s.len() > 18 is return false end
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = ord(s, i)
+        if c < 48 || c > 57 is return false end
+        i += 1
+    end
+    return true
+end
+
+pub fn braced(name: string) -> string is return "{{" + name + "}}" end
+
+pub fn rows() -> int is return rows_c() end
+
+;; jak `split("\n")`, ale liniowo - `string.split` z biblioteki jest kwadratowe
+pub fn lines(text: string) -> [string] is
+    let count: int = count_lines_c(text)
+    let _start: string = line_cursor_c(text, 0)
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i <= count is
+        out.push(line_cursor_c(text, 1))
+        i += 1
+    end
+    return out
+end
+
+;; rekord zakończony bajtem 0x1e; "" przy końcu strumienia
+pub fn read_record(fd: int) -> string is return read_record_c(fd) end
+pub fn write_fd(fd: int, s: string) is write_c(fd, s) end
