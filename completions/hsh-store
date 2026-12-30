@@ -1,0 +1,14 @@
+# hsh-store
+list	wtyczki z indeksu
+search	szukaj
+info
+install	pobierz i włącz
+remove	usuń
+enable	włącz
+disable	wyłącz
+update	zaktualizuj
+theme	ustaw motyw zsh (off = wbudowany)
+refresh	pobierz indeks od nowa
+
+[remove enable disable update]
+!hsh-store names
