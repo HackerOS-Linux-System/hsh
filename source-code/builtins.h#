@@ -12,11 +12,15 @@ mod smarthints
 mod theme
 mod docs
 mod settings
+mod plugins
+mod plugins_ui
+mod jumpdir
+mod startup
 mod textcmds
 mod check
 
 fn builtin_list() -> string is
-    return "cd pwd exit export unset readonly declare typeset local alias unalias set shift read eval source . exec return break continue trap jobs fg bg kill wait which type command true false : theme settings history help pushd popd dirs hsh-audit hsh-version stop umask ulimit getopts [ test echo printf mapfile readarray let shopt"
+    return "cd pwd exit export unset readonly declare typeset local alias unalias set shift read eval source . exec return break continue trap jobs fg bg kill wait which type command true false : hsh-theme hsh-settings hsh-store hsh-reload hsh-scripts hsh-hook hsh-zsh z history help pushd popd dirs hsh-audit hsh-version stop umask ulimit getopts [ test echo printf mapfile readarray let shopt"
 end
 
 pub fn names() -> [string] is
@@ -118,16 +122,210 @@ fn cd(sh: &mut state::Shell, argv: [string]) is
     state::export_var(sh, "PWD", sys::cwd())
     if echo_it is say(sys::cwd()) end
     sh.status = 0
+    if sh.interactive && sys::cwd() != old is
+        jumpdir::visit(sh, sys::cwd())
+        sys::flush()
+        let none: [string] = []
+        run::run_hook(sh, "chpwd", none)
+    end
+end
+
+;; `z słowo...` skacze do najlepszego dopasowania, `z -l [słowa]` pokazuje listę
+fn jump(sh: &mut state::Shell, argv: [string]) is
+    let mut terms: [string] = []
+    let mut list: bool = false
+    let mut i: int = 1
+    while i < argv.len() is
+        if argv[i] == "-l" is list = true else is terms.push(argv[i]) end
+        i += 1
+    end
+    if list is
+        let found: [string] = jumpdir::ranked(sh, terms)
+        let mut k: int = 0
+        while k < found.len() is
+            say(found[k])
+            k += 1
+        end
+        return
+    end
+    if terms.len() == 0 is
+        cd(sh, ["cd"])
+        return
+    end
+    if terms.len() == 1 && (terms[0] == "-" || sys::is_dir(terms[0])) is
+        cd(sh, ["cd", terms[0]])
+        return
+    end
+    let found: [string] = jumpdir::ranked(sh, terms)
+    let mut k: int = 0
+    while k < found.len() is
+        if found[k] != sys::cwd() is
+            say(found[k])
+            sys::flush()
+            cd(sh, ["cd", found[k]])
+            return
+        end
+        k += 1
+    end
+    complain(sh, "z: brak pasującego katalogu: " + terms.join(" "), 1)
+end
+
+pub fn source_path(sh: &mut state::Shell, path: string) is
+    let argv: [string] = [".", path]
+    source_file(sh, argv)
+end
+
+fn plugins_usage() is
+    say("hsh-store                      menedżer pełnoekranowy")
+    say("hsh-store refresh              pobierz / odśwież indeks")
+    say("hsh-store search SŁOWO         szukaj w indeksie")
+    say("hsh-store list                 zainstalowane")
+    say("hsh-store info NAZWA")
+    say("hsh-store install NAZWA|URL [plugin|theme]")
+    say("hsh-store remove|enable|disable|update NAZWA")
+    say("hsh-store theme NAZWA|off")
+end
+
+fn plugins_cmd(sh: &mut state::Shell, argv: [string]) is
+    if argv.len() == 1 is
+        if !sys::isatty(0) || !sys::isatty(1) is
+            plugins_usage()
+            return
+        end
+        plugins_ui::open(sh)
+        plugins::load_enabled(sh)
+        sh.status = 0
+        return
+    end
+    let sub: string = argv[1]
+    let mut arg: string = ""
+    if argv.len() > 2 is arg = argv[2] end
+    if sub == "refresh" is
+        let err: string = plugins::refresh(sh)
+        if err != "" is complain(sh, "hsh-store: " + err, 1) else is say("indeks: " + to_string(plugins::index(sh).len()) + " pozycji") end
+        return
+    end
+    if sub == "list" || sub == "names" is
+        let st: plugins::Store = plugins::load(sh)
+        let mut i: int = 0
+        while i < st.list.len() is
+            let e: plugins::Installed = st.list[i]
+            i += 1
+            let mut mark: string = "wyłączone"
+            if e.enabled is mark = "włączone" end
+            if st.theme == e.name is mark = "aktywny motyw" end
+            if sub == "names" is say(e.name) else is say(e.name + "\t" + e.kind + "\t" + mark + "\t" + e.url) end
+        end
+        return
+    end
+    if arg == "" is
+        plugins_usage()
+        if sub != "help" && sub != "--help" is sh.status = 2 end
+        return
+    end
+    if sub == "search" || sub == "info" || sub == "install" is
+        let url: bool = sub == "install" && arg.contains("://")
+        let mut all: [plugins::Item] = []
+        if !url is
+            all = plugins::index(sh)
+            if all.len() == 0 is
+                let err: string = plugins::refresh(sh)
+                if err != "" is
+                    complain(sh, "hsh-store: " + err, 1)
+                    return
+                end
+                all = plugins::index(sh)
+            end
+        end
+        let mut kind: string = ""
+        if argv.len() > 3 is kind = argv[3] end
+        let q: string = arg.to_lower()
+        let mut shown: int = 0
+        let mut i: int = 0
+        while i < all.len() is
+            let it: plugins::Item = all[i]
+            i += 1
+            if sub == "search" is
+                if it.name.to_lower().contains(q) || it.desc.to_lower().contains(q) is
+                    say(it.name + "\t" + it.kind + "\t" + it.url)
+                    shown += 1
+                end
+                continue
+            end
+            if it.name.to_lower() != q || (kind != "" && it.kind != kind) is continue end
+            if sub == "info" is
+                say(it.name + " (" + it.kind + ")\n" + it.url + "\n" + it.desc)
+                shown += 1
+                continue
+            end
+            let (msg, ok) = plugins::install(sh, it)
+            finish_plugin(sh, msg, ok)
+            return
+        end
+        if url is
+            let parts: [string] = arg.split("/")
+            let mut name: string = parts[parts.len() - 1]
+            if kind == "" is
+                kind = "plugin"
+                if name.ends_with(".zsh-theme") is kind = "theme" end
+            end
+            let exts: [string] = [".git", ".zsh-theme", ".plugin.zsh", ".zsh"]
+            let mut e: int = 0
+            while e < exts.len() is
+                if name.ends_with(exts[e]) is name = name[0..name.len() - exts[e].len()] end
+                e += 1
+            end
+            let (msg, ok) = plugins::install(sh, plugins::Item { kind: kind, name: name, url: arg, desc: "" })
+            finish_plugin(sh, msg, ok)
+            return
+        end
+        if shown == 0 is complain(sh, "hsh-store: nie znaleziono: " + arg, 1) end
+        return
+    end
+    if sub == "remove" is
+        let (msg, ok) = plugins::remove(sh, arg)
+        finish_plugin(sh, msg, ok)
+    elsif sub == "enable" || sub == "disable" is
+        let (msg, ok) = plugins::set_enabled(sh, arg, sub == "enable")
+        finish_plugin(sh, msg, ok)
+    elsif sub == "update" is
+        let (msg, ok) = plugins::update(sh, arg)
+        finish_plugin(sh, msg, ok)
+    elsif sub == "theme" is
+        let (msg, ok) = plugins::set_theme(sh, arg)
+        finish_plugin(sh, msg, ok)
+    else is
+        plugins_usage()
+        sh.status = 2
+    end
+end
+
+fn finish_plugin(sh: &mut state::Shell, msg: string, ok: bool) is
+    if !ok is
+        complain(sh, "hsh-store: " + msg, 1)
+        return
+    end
+    say(msg)
+    sys::flush()
+    ;; od razu w bieżącej sesji
+    if sh.interactive && sh.plugins is plugins::load_enabled(sh) end
+    sh.status = 0
 end
 
 ;; jedna linia `declare -p`; false = nie ma takiej zmiennej
 fn show_var(sh: &mut state::Shell, n: string, want: string) -> bool is
+    let ref_at: int = state::find(sh.refs, n)
+    if ref_at >= 0 is
+        say("declare -n " + n + "=" + sys::quoted_value(sh.targets[ref_at]))
+        return true
+    end
     let at: int = state::find_array(sh, n)
     if at < 0 && !state::has_var(sh, n) is return false end
     let mut flags: string = ""
     if at >= 0 is
         if sh.arrays[at].assoc is flags = "A" else is flags = "a" end
     end
+    if state::find(sh.ints, n) >= 0 is flags = flags + "i" end
     if state::find(sh.ro, n) >= 0 is flags = flags + "r" end
     if at < 0 && sys::hasenv(n) is flags = flags + "x" end
     let mut k: int = 0
@@ -196,20 +394,20 @@ fn declare_show(sh: &mut state::Shell, argv: [string]) -> bool is
         i += 1
     end
     if flags.contains("f") || flags.contains("F") is
-        if !flags.contains("F") is
-            complain(sh, cmd + " -f: wypisywanie treści funkcji nie jest obsługiwane (jest -F)", 1)
-            return true
-        end
+        let bodies: bool = !flags.contains("F")
         if names.len() == 0 is
             let mut k: int = 0
             while k < sh.funcs.len() is
-                say("declare -f " + sh.funcs[k].name)
+                if bodies is say(sh.funcs[k].text) else is say("declare -f " + sh.funcs[k].name) end
                 k += 1
             end
         end
         let mut k: int = 0
         while k < names.len() is
-            if state::find_func(sh, names[k]) >= 0 is say(names[k]) else is sh.status = 1 end
+            let at: int = state::find_func(sh, names[k])
+            if at < 0 is sh.status = 1
+            elsif bodies is say(sh.funcs[at].text)
+            else is say(names[k]) end
             k += 1
         end
         return true
@@ -237,12 +435,17 @@ fn declare(sh: &mut state::Shell, argv: [string]) is
     if declare_show(sh, argv) is return end
     let cmd: string = argv[0]
     let mut flags: string = ""
+    let mut off: string = ""
     let mut i: int = 1
     while i < argv.len() is
         let mut a: string = argv[i]
         i += 1
         if a.starts_with("-") is
             flags = flags + a[1..a.len()]
+            continue
+        end
+        if a.starts_with("+") && a.len() > 1 is
+            off = off + a[1..a.len()]
             continue
         end
         let raw_array: bool = a.starts_with(sys::chr(2))
@@ -261,6 +464,21 @@ fn declare(sh: &mut state::Shell, argv: [string]) is
             continue
         end
         let scoped: bool = (cmd == "local" || cmd == "declare" || cmd == "typeset") && sh.calls > 0 && !flags.contains("g")
+        let nameref: bool = flags.contains("n") && cmd != "export"
+        if off.contains("n") is state::drop_ref(sh, base) end
+        if off.contains("i") && state::find(sh.ints, base) >= 0 is sh.ints = state::without(sh.ints, state::find(sh.ints, base)) end
+        if nameref && val == base is
+            complain(sh, cmd + ": " + base + ": odwołanie do samej siebie", 1)
+            continue
+        end
+        ;; poprzednie `declare -n` pod tą nazwą wraca po wyjściu z funkcji
+        let ref_at: int = state::find(sh.refs, base)
+        if scoped && ref_at >= 0 is
+            sh.lnames.push(base)
+            sh.lvals.push("")
+            sh.lhad.push("n" + sh.targets[ref_at])
+            state::drop_ref(sh, base)
+        end
         if scoped is
             let at: int = state::find_array(sh, base)
             sh.lnames.push(base)
@@ -275,8 +493,21 @@ fn declare(sh: &mut state::Shell, argv: [string]) is
                 sh.lhad.push("")
             end
             ;; `local x` bez wartości zaczyna od pustej
-            if eq < 0 is state::unset(sh, base) end
+            if eq < 0 || nameref is state::unset(sh, base) end
         end
+        if nameref is
+            state::drop_ref(sh, base)
+            if val != "" is
+                if state::resolve(sh, val) == base is
+                    complain(sh, cmd + ": " + base + ": cykliczne odwołanie", 1)
+                    continue
+                end
+                sh.refs.push(base)
+                sh.targets.push(val)
+            end
+            continue
+        end
+        if flags.contains("i") && state::find(sh.ints, base) < 0 is sh.ints.push(base) end
         if flags.contains("A") || flags.contains("a") is
             if state::find_array(sh, base) < 0 || scoped is state::new_array(sh, base, flags.contains("A")) end
         end
@@ -286,7 +517,8 @@ fn declare(sh: &mut state::Shell, argv: [string]) is
             if eq < 0 is val = state::get(sh, base) end
             state::export_var(sh, base, val)
         elsif eq >= 0 is
-            state::set(sh, base, val)
+            if state::find(sh.ints, base) >= 0 is run::assign_word(sh, name + "=" + sys::chr(39) + val.replace("'", "") + sys::chr(39))
+            else is state::set(sh, base, val) end
         end
         if cmd == "readonly" || flags.contains("r") is sh.ro.push(base) end
     end
@@ -564,7 +796,7 @@ fn shopt(sh: &mut state::Shell, argv: [string]) is
         if argv[i].starts_with("-") is mode = mode + argv[i][1..argv[i].len()] else is names.push(argv[i]) end
         i += 1
     end
-    if names.len() == 0 is names = ["extglob", "failglob", "nullglob"] end
+    if names.len() == 0 is names = ["extglob", "failglob", "globstar", "nullglob"] end
     let mut k: int = 0
     while k < names.len() is
         let n: string = names[k]
@@ -573,6 +805,16 @@ fn shopt(sh: &mut state::Shell, argv: [string]) is
             ;; wzorce extglob działają zawsze
             if mode.contains("u") is complain(sh, "shopt: extglob jest zawsze włączony", 1)
             elsif !mode.contains("s") && !mode.contains("q") is say("extglob\ton") end
+            continue
+        end
+        if n == "globstar" is
+            if mode.contains("s") || mode.contains("u") is
+                sh.globstar = mode.contains("s")
+            else is
+                let mut state_text: string = "off"
+                if sh.globstar is state_text = "on" else is sh.status = 1 end
+                if !mode.contains("q") is say(n + "\t" + state_text) end
+            end
             continue
         end
         if n != "nullglob" && n != "failglob" is
@@ -614,6 +856,7 @@ end
 ;; nazwa albo numer -> nazwa kanoniczna ("" = nieznany)
 fn signal_name(s: string) -> string is
     if s.to_upper() == "ERR" is return "ERR" end
+    if s.to_upper() == "DEBUG" is return "DEBUG" end
     let n: int = sys::signal_number(s)
     if n < 0 is return "" end
     return sys::signal_text(n)
@@ -624,7 +867,7 @@ fn trap(sh: &mut state::Shell, argv: [string]) is
         let mut i: int = 0
         while i < sh.traps.len() is
             let mut label: string = sh.traps[i]
-            if label != "EXIT" && label != "ERR" is label = "SIG" + label end
+            if label != "EXIT" && label != "ERR" && label != "DEBUG" is label = "SIG" + label end
             say("trap -- " + quote(sh.trapcmds[i]) + " " + label)
             i += 1
         end
@@ -659,7 +902,7 @@ fn trap(sh: &mut state::Shell, argv: [string]) is
                 sh.traps.push(name)
                 sh.trapcmds.push(cmd)
             end
-            if name != "ERR" && name != "EXIT" is sys::block_signal(sys::signal_number(name)) end
+            if name != "ERR" && name != "EXIT" && name != "DEBUG" is sys::block_signal(sys::signal_number(name)) end
         end
     end
 end
@@ -927,6 +1170,18 @@ fn source_file(sh: &mut state::Shell, argv: [string]) is
     sh.args = old
 end
 
+fn unset_function(sh: &mut state::Shell, name: string) is
+    let at: int = state::find_func(sh, name)
+    if at < 0 is return end
+    let mut keep: [parse::Node] = []
+    let mut i: int = 0
+    while i < sh.funcs.len() is
+        if i != at is keep.push(sh.funcs[i]) end
+        i += 1
+    end
+    sh.funcs = keep
+end
+
 pub fn run_builtin(sh: &mut state::Shell, argv: [string]) is
     let c: string = argv[0]
     let before: int = sh.status
@@ -959,8 +1214,25 @@ pub fn run_builtin(sh: &mut state::Shell, argv: [string]) is
         declare(sh, argv)
     elsif c == "unset" is
         let mut i: int = 1
+        let mut only_ref: bool = false
+        let mut functions: bool = false
+        while i < argv.len() && argv[i].starts_with("-") is
+            if argv[i].contains("n") is only_ref = true end
+            if argv[i].contains("f") is functions = true end
+            i += 1
+        end
         while i < argv.len() is
             let t: string = argv[i]
+            if only_ref is
+                state::drop_ref(sh, t)
+                i += 1
+                continue
+            end
+            if functions is
+                unset_function(sh, t)
+                i += 1
+                continue
+            end
             let br: int = t.index_of("[")
             if br > 0 && t.ends_with("]") is
                 let base: string = t[0..br]
@@ -1105,16 +1377,16 @@ pub fn run_builtin(sh: &mut state::Shell, argv: [string]) is
                 i += 1
             end
         end
-    elsif c == "theme" is
+    elsif c == "hsh-theme" is
         if argv.len() < 2 is
             say("bieżący motyw: " + sh.theme_name)
             say("dostępne: " + theme::theme_names().join(", "))
         elsif state::find(theme::theme_names(), argv[1]) >= 0 is
             sh.theme_name = argv[1]
         else is
-            complain(sh, "theme: nieznany motyw " + argv[1], 1)
+            complain(sh, "hsh-theme: nieznany motyw " + argv[1], 1)
         end
-    elsif c == "settings" is
+    elsif c == "hsh-settings" is
         settings::open(sh)
     elsif c == "history" is
         if sh.history_path != "" is
@@ -1155,12 +1427,33 @@ pub fn run_builtin(sh: &mut state::Shell, argv: [string]) is
             i -= 1
         end
         say(out.join(" "))
+    elsif c == "hsh-store" is
+        plugins_cmd(sh, argv)
+    elsif c == "hsh-zsh" is
+        plugins::call_zsh(sh, argv)
+    elsif c == "hsh-hook" is
+        if argv.len() != 3 || (argv[1] != "precmd" && argv[1] != "preexec" && argv[1] != "chpwd") is
+            complain(sh, "hsh-hook: użycie: hsh-hook precmd|preexec|chpwd 'polecenie'", 2)
+        else is
+            sh.hook_names.push(argv[1])
+            sh.hook_cmds.push(argv[2])
+        end
+    elsif c == "hsh-reload" is
+        let _cfg = startup::rc(sh, "")
+    elsif c == "hsh-scripts" is
+        let mut i: int = 0
+        while i < sh.scripts.len() is
+            say(sh.scripts[i])
+            i += 1
+        end
+    elsif c == "z" is
+        jump(sh, argv)
     elsif c == "hsh-audit" is
         let v: security::AuditVerifyResult = security::verify_audit_log(state::get(sh, "HOME"))
         if v.ok is say("audit log OK (" + to_string(v.count) + " wpisów)")
         else is complain(sh, "audit log uszkodzony w linii " + to_string(v.broken_at), 1) end
     elsif c == "hsh-version" is
-        say("hsh v0.6 (H# edition 2027)")
+        say("hsh v0.7 (H# edition 2027)")
     end
     sys::flush()
 end
