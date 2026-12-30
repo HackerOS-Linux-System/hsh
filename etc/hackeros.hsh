@@ -1,0 +1,21 @@
+# /etc/hsh/hackeros.hsh — funkcje HackerOS przeniesione ze skel/.zshrc.
+# Ładowane przez `-> source` w /etc/hsh/hshrc.
+
+# kolorowy, klikalny odnośnik: link "tekst" adres
+function link() {
+    local text="$1"
+    local url="$2"
+    echo -e "\e[1;31m\e]8;;$url\a$text\e]8;;\a\e[0m"
+}
+
+# otwiera adres w domyślnej przeglądarce
+function openlink() {
+    local url="$1"
+    if command -v xdg-open >/dev/null; then
+        xdg-open "$url" >/dev/null 2>&1 &
+    elif command -v gnome-open >/dev/null; then
+        gnome-open "$url" >/dev/null 2>&1 &
+    else
+        echo "❌ Nie można otworzyć linku: $url"
+    fi
+}
