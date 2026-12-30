@@ -1,19 +1,22 @@
 using: 2027
 ;; hsh :: settings — ekran ustawień na bibliotece `tui` (Model → Update → View).
 
-get [std::fs] from [*]
 get [bit::tui as tui] from [*]
 
 mod sys
 mod state
 mod theme
 mod textcmds
+mod hk
 
 struct M is
     pub row: int
     pub theme: int
     pub vi: bool
     pub confirm: bool
+    pub autocd: bool
+    pub ignore_space: bool
+    pub audit: bool
     pub save: bool
 end
 
@@ -57,9 +60,12 @@ fn view(model: any) -> string is
     let mut body: string = row_text(m.row == 0, "Motyw                     ", all[m.theme])
     body = body + "\n" + row_text(m.row == 1, "Tryb edycji               ", mode_name(m.vi))
     body = body + "\n" + row_text(m.row == 2, "Potwierdzaj groźne komendy", yes_no(m.confirm))
+    body = body + "\n" + row_text(m.row == 3, "autocd                    ", yes_no(m.autocd))
+    body = body + "\n" + row_text(m.row == 4, "Spacja = poza historią    ", yes_no(m.ignore_space))
+    body = body + "\n" + row_text(m.row == 5, "Log audytu                ", yes_no(m.audit))
     body = body + "\n\n" + preview(all[m.theme])
     let help: string = "↑↓ wybór   ←→ zmiana   enter zapisz   esc anuluj"
-    return tui::box_titled("Ustawienia hsh", body, "rounded", "cyan") + "\n" + tui::colorize(help, "bright_black")
+    return tui::box_titled("hsh-settings", body, "rounded", "cyan") + "\n" + tui::colorize(help, "bright_black")
 end
 
 fn change(m: M, step: int) -> M is
@@ -69,9 +75,10 @@ fn change(m: M, step: int) -> M is
         n.theme = (n.theme + step + count) % count
     elsif n.row == 1 is
         n.vi = !n.vi
-    else is
-        n.confirm = !n.confirm
-    end
+    elsif n.row == 2 is n.confirm = !n.confirm
+    elsif n.row == 3 is n.autocd = !n.autocd
+    elsif n.row == 4 is n.ignore_space = !n.ignore_space
+    else is n.audit = !n.audit end
     return n
 end
 
@@ -83,8 +90,8 @@ fn update(model: any, msg: any) -> (any, fn() -> any) is
         m.save = true
         return (m, tui::cmd_quit())
     end
-    if key == "up" || key == "k" is m.row = (m.row + 2) % 3 end
-    if key == "down" || key == "j" || key == "tab" is m.row = (m.row + 1) % 3 end
+    if key == "up" || key == "k" is m.row = (m.row + 5) % 6 end
+    if key == "down" || key == "j" || key == "tab" is m.row = (m.row + 1) % 6 end
     if key == "left" || key == "h" is m = change(m, -1) end
     if key == "right" || key == "l" || key == "space" is m = change(m, 1) end
     return (m, tui::cmd_none())
@@ -92,56 +99,16 @@ end
 
 ;; ── zapis do ~/.hshrc ──────────────────────────────────────────────────────
 
-;; podmienia `key = ...` w sekcji (zachowuje komentarz), a gdy go brak — dopisuje
-pub fn rc_set(text: string, section: string, key: string, value: string) -> string is
-    let lines: [string] = text.split("\n")
-    let mut out: [string] = []
-    let mut current: string = ""
-    let mut done: bool = false
-    let mut i: int = 0
-    while i < lines.len() is
-        let line: string = lines[i]
-        let t: string = line.trim()
-        i += 1
-        if t.starts_with("[") && t.ends_with("]") is
-            current = t[1..t.len() - 1].trim()
-        elsif !done && current == section && t.index_of("=") > 0 && t[0..t.index_of("=")].trim() == key is
-            let mut comment: string = ""
-            let hash: int = line.index_of("#")
-            if hash >= 0 is comment = "   " + line[hash..line.len()] end
-            out.push(key + " = " + value + comment)
-            done = true
-            continue
-        end
-        out.push(line)
-    end
-    if done is return out.join("\n") end
-    let mut added: [string] = []
-    i = 0
-    while i < out.len() is
-        added.push(out[i])
-        if !done && out[i].trim() == "[" + section + "]" is
-            added.push(key + " = " + value)
-            done = true
-        end
-        i += 1
-    end
-    if !done is
-        added.push("[" + section + "]")
-        added.push(key + " = " + value)
-        added.push("")
-    end
-    return added.join("\n")
-end
-
-fn save(sh: &mut state::Shell, theme_name: string, vi: bool, confirm: bool) is
+fn save(sh: &mut state::Shell, m: M, theme_name: string) is
     let path: string = state::get(sh, "HOME") + "/.hshrc"
-    let mut text: string = ""
-    if fs::exists(path) is text = fs::read_lines(path).join("\n") + "\n" end
-    text = rc_set(text, "shell", "default_theme", "\"" + theme_name + "\"")
-    text = rc_set(text, "shell", "edit_mode", "\"" + mode_name(vi) + "\"")
-    text = rc_set(text, "safety", "confirm_dangerous", to_string(confirm))
-    fs::write(path, text)
+    let mut text: string = sys::read_file(path)
+    text = hk::set_value(text, "shell", "theme", theme_name)
+    text = hk::set_value(text, "shell", "edit_mode", mode_name(m.vi))
+    text = hk::set_value(text, "shell", "autocd", to_string(m.autocd))
+    text = hk::set_value(text, "shell", "history_ignore_space", to_string(m.ignore_space))
+    text = hk::set_value(text, "shell", "audit_log", to_string(m.audit))
+    text = hk::set_value(text, "safety", "confirm_dangerous", to_string(m.confirm))
+    sys::write_private(path, text)
 end
 
 ;; bez terminala: zwykłe menu z numerami
@@ -170,7 +137,7 @@ pub fn open(sh: &mut state::Shell) is
         plain_menu(sh)
         return
     end
-    let start: M = M { row: 0, theme: theme_index(sh.theme_name), vi: sh.edit_vi, confirm: sh.confirm_dangerous, save: false }
+    let start: M = M { row: 0, theme: theme_index(sh.theme_name), vi: sh.edit_vi, confirm: sh.confirm_dangerous, autocd: sh.autocd, ignore_space: sh.ignore_space, audit: sh.audit, save: false }
     let init = || -> any is
         return start
     end
@@ -183,6 +150,9 @@ pub fn open(sh: &mut state::Shell) is
     sh.theme_name = all[done.theme]
     sh.edit_vi = done.vi
     sh.confirm_dangerous = done.confirm
-    save(sh, sh.theme_name, done.vi, done.confirm)
+    sh.autocd = done.autocd
+    sh.ignore_space = done.ignore_space
+    sh.audit = done.audit
+    save(sh, done, sh.theme_name)
     sys::out("Zapisano w ~/.hshrc (motyw: " + sh.theme_name + ", tryb: " + mode_name(done.vi) + ").\n")
 end
