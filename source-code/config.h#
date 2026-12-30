@@ -1,193 +1,246 @@
 using: 2027
+;; hsh :: config — `/etc/hsh/hshrc` i `~/.hshrc` w formacie `.hk`.
 
 get [std::fs] from [*]
-mod util
+
+mod sys
 mod state
-struct HshConfig is
+mod hk
+mod expand
+mod run
+mod check
+
+pub struct HshConfig is
     pub history_limit: int
     pub default_theme: string
     pub errexit: bool
     pub xtrace: bool
     pub nounset: bool
-    pub show_duration: bool
-    pub show_exit_code: bool
-    pub show_hidden: bool
     pub max_completions: int
     pub confirm_dangerous: bool
     pub deny_commands: [string]
-    pub auto_chmod: bool
     pub edit_vi: bool
+    pub autocd: bool
+    pub ignore_space: bool
+    pub audit_log: bool
+    pub prompt_format: string
+    pub sources: [string]
+    pub plugins: bool
+    pub editor: string
 end
 
 pub fn config_default() -> HshConfig is
     return HshConfig {
         history_limit: 10000, default_theme: "hacker",
-        errexit: false, xtrace: false, nounset: false,
-        show_duration: true, show_exit_code: true,
-        show_hidden: false, max_completions: 20,
-        confirm_dangerous: true, deny_commands: [], auto_chmod: true, edit_vi: false,
+        errexit: false, xtrace: false, nounset: false, max_completions: 40,
+        confirm_dangerous: true, deny_commands: [], edit_vi: false,
+        autocd: true, ignore_space: true, audit_log: true, prompt_format: "", sources: [], plugins: true, editor: "auto",
     }
 end
 
-fn apply_bool_key(mut cfg: HshConfig, key: string, value: string) -> HshConfig is
-    let on = value == "true"
-    if key == "errexit" is cfg.errexit = on end
-    if key == "xtrace" is cfg.xtrace = on end
-    if key == "nounset" is cfg.nounset = on end
-    if key == "show_duration" is cfg.show_duration = on end
-    if key == "show_exit_code" is cfg.show_exit_code = on end
-    if key == "show_hidden" is cfg.show_hidden = on end
-    if key == "confirm_dangerous" is cfg.confirm_dangerous = on end
-    if key == "auto_chmod" is cfg.auto_chmod = on end
-    return cfg
+fn warn(path: string, msg: string) is
+    sys::err_line("hsh: " + path + ": " + msg)
 end
 
-fn apply_shell_key(mut cfg: HshConfig, key: string, value: string) -> HshConfig is
+fn truthy(v: string) -> bool is
+    let l: string = v.to_lower()
+    return l == "true" || l == "1" || l == "yes" || l == "tak"
+end
+
+fn shell_key(cfg: &mut HshConfig, key: string, v: string, e: hk::Entry) -> bool is
     if key == "history_limit" is
-        if util::is_all_digits(value) is cfg.history_limit = value.parse_int() end
-    end
-    if key == "default_theme" is cfg.default_theme = value end
-    if key == "edit_mode" is cfg.edit_vi = value == "vi" end
-    cfg = apply_bool_key(cfg, key, value)
-    return cfg
-end
-
-fn apply_prompt_key(mut cfg: HshConfig, key: string, value: string) -> HshConfig is
-    cfg = apply_bool_key(cfg, key, value)
-    return cfg
-end
-
-fn apply_completion_key(mut cfg: HshConfig, key: string, value: string) -> HshConfig is
-    if key == "max_completions" is
-        if util::is_all_digits(value) is cfg.max_completions = value.parse_int() end
-    end
-    cfg = apply_bool_key(cfg, key, value)
-    return cfg
-end
-
-fn apply_safety_key(mut cfg: HshConfig, key: string, value: string) -> HshConfig is
-    if key == "deny_commands" is
-        let parts: [string] = value.split(",")
-        let mut out: [string] = []
+        if sys::is_digits(v) is cfg.history_limit = v.parse_int() end
+    elsif key == "theme" || key == "default_theme" is cfg.default_theme = v
+    elsif key == "edit_mode" is cfg.edit_vi = v == "vi"
+    elsif key == "errexit" is cfg.errexit = truthy(v)
+    elsif key == "xtrace" is cfg.xtrace = truthy(v)
+    elsif key == "nounset" is cfg.nounset = truthy(v)
+    elsif key == "autocd" is cfg.autocd = truthy(v)
+    elsif key == "history_ignore_space" is cfg.ignore_space = truthy(v)
+    elsif key == "audit_log" is cfg.audit_log = truthy(v)
+    elsif key == "plugins" is cfg.plugins = truthy(v)
+    elsif key == "editor" is cfg.editor = v
+    elsif key == "source" is
         let mut i: int = 0
-        while i < parts.len() is
-            if parts[i].trim() != "" is out.push(parts[i].trim()) end
+        while i < e.items.len() is
+            cfg.sources.push(e.items[i])
             i += 1
         end
-        cfg.deny_commands = out
+    else is return false end
+    return true
+end
+
+;; `[scripts] -> nazwa => polecenia` staje się funkcją powłoki; argumenty to `$1`, `"$@"`
+fn define_script(sh: &mut state::Shell, path: string, name: string, body: string) is
+    if name.contains(" ") || name.contains(".") is
+        warn(path, "[scripts] " + name + ": nazwa nie może mieć spacji ani kropek")
+        return
     end
-    cfg = apply_bool_key(cfg, key, value)
-    return cfg
-end
-
-fn apply_scripts_key(mut cfg: HshConfig, key: string, value: string) -> HshConfig is
-    cfg = apply_bool_key(cfg, key, value)
-    return cfg
-end
-
-;; `"vi"   # komentarz` -> `"vi"`; `#` wewnątrz cudzysłowów zostaje
-fn without_comment(v: string) -> string is
-    if v.starts_with("\"") || v.starts_with("'") is
-        let q: string = v[0..1]
-        let close: int = v[1..v.len()].index_of(q)
-        if close >= 0 is return v[0..close + 2] end
-        return v
+    let src: string = "function " + name + " {{\n" + body + "\n}}"
+    let status: int = sh.status
+    run::run_source(sh, src)
+    if state::find_func(sh, name) < 0 is warn(path, "[scripts] " + name + ": błąd w poleceniu") else is
+        if state::find(sh.scripts, name) < 0 is sh.scripts.push(name) end
     end
-    let at: int = v.index_of(" #")
-    if at >= 0 is return v[0..at].trim() end
-    return v
+    sh.status = status
 end
 
-pub fn load_hshrc(sh: &mut state::Shell, path: string) -> HshConfig is
-    let mut cfg: HshConfig = config_default()
-    if !fs::exists(path) is return cfg end
-    let lines: [string] = fs::read_lines(path)
-    let mut section: string = ""
-    let mut i: int = 0
-    while i < lines.len() is
-        let line: string = lines[i].trim()
-        i += 1
-        if line == "" || line.starts_with("#") || line.starts_with(";;") is continue end
-        if line.starts_with("[") && line.ends_with("]") is
-            section = line[1..line.len() - 1].trim()
-            continue
+fn apply(sh: &mut state::Shell, cfg: &mut HshConfig, path: string, e: hk::Entry) is
+    let s: string = e.section
+    let k: string = e.key
+    let v: string = e.value
+    if s == "shell" is
+        if !shell_key(cfg, k, v, e) && k != "show_duration" && k != "show_exit_code" && k != "auto_chmod" is
+            warn(path, "linia " + to_string(e.line) + ": nieznany klucz [shell] " + k)
         end
-        let eq: int = line.index_of("=")
-        if eq < 0 is continue end
-        let key: string = line[0..eq].trim()
-        let value: string = util::strip_quotes(without_comment(line[eq + 1..line.len()].trim()))
-        if section == "env" is state::export_var(sh, key, value) end
-        if section == "aliases" is state::set_alias(sh, key, value) end
-        if section == "shell" is cfg = apply_shell_key(cfg, key, value) end
-        if section == "prompt" is cfg = apply_prompt_key(cfg, key, value) end
-        if section == "completion" is cfg = apply_completion_key(cfg, key, value) end
-        if section == "safety" is cfg = apply_safety_key(cfg, key, value) end
-        if section == "scripts" is cfg = apply_scripts_key(cfg, key, value) end
+    elsif s == "prompt" is
+        if k == "format" is cfg.prompt_format = v end
+    elsif s == "safety" is
+        if k == "confirm_dangerous" is cfg.confirm_dangerous = truthy(v) end
+        if k == "deny_commands" is
+            let parts: [string] = v.replace(",", "\n").split("\n")
+            let mut i: int = 0
+            while i < parts.len() is
+                if parts[i].trim() != "" is cfg.deny_commands.push(parts[i].trim()) end
+                i += 1
+            end
+        end
+    elsif s == "completion" is
+        if k == "max_completions" && sys::is_digits(v) is cfg.max_completions = v.parse_int() end
+    elsif s == "env" is
+        state::export_var(sh, k, expand::single(sh, v))
+    elsif s == "path" is
+        if k == "prepend" || k == "append" is
+            let mut i: int = e.items.len() - 1
+            if k == "append" is i = 0 end
+            while i >= 0 && i < e.items.len() is
+                let dir: string = expand::single(sh, e.items[i])
+                let now: string = state::get(sh, "PATH")
+                let have: [string] = now.split(":")
+                if state::find(have, dir) < 0 is
+                    if k == "prepend" is state::export_var(sh, "PATH", dir + ":" + now)
+                    else is state::export_var(sh, "PATH", now + ":" + dir) end
+                end
+                if k == "prepend" is i -= 1 else is i += 1 end
+            end
+        end
+    elsif s == "aliases" is
+        state::set_alias(sh, k, v)
+    elsif s == "scripts" is
+        define_script(sh, path, k, v)
+    elsif s == "hooks" is
+        if k == "precmd" || k == "preexec" || k == "chpwd" is
+            let mut i: int = 0
+            while i < e.items.len() is
+                sh.hook_names.push(k)
+                sh.hook_cmds.push(e.items[i])
+                i += 1
+            end
+        else is
+            warn(path, "nieznany hook " + k + " (jest: precmd, preexec, chpwd)")
+        end
+    else is
+        warn(path, "linia " + to_string(e.line) + ": nieznana sekcja [" + s + "]")
     end
-    return cfg
 end
 
-;; Same default content (sections/keys/comments) as the original's
-;; `DEFAULT_HSHRC`, minus the hint/path-cache JSON file settings
-;; (the original kept those in separate
-;; state files rather than reading them back out of the
-;; config file, so there's nothing here for those keys to configure).
+pub fn load_into(sh: &mut state::Shell, cfg: &mut HshConfig, path: string) is
+    if !sys::is_file(path) is return end
+    let mut doc: hk::Doc = hk::parse(sys::read_file(path))
+    hk::resolve(&mut doc)
+    let mut i: int = 0
+    while i < doc.errors.len() is
+        warn(path, doc.errors[i])
+        i += 1
+    end
+    i = 0
+    while i < doc.entries.len() is
+        apply(sh, cfg, path, doc.entries[i])
+        i += 1
+    end
+end
+
 pub fn default_hshrc_text() -> string is
-    let mut s = ""
-    s = s + "# ─────────────────────────────────────────────────────────\n"
-    s = s + "# ~/.hshrc — hsh (H# port) config\n"
-    s = s + "# ─────────────────────────────────────────────────────────\n\n"
+    let mut s: string = ""
+    s = s + "! ~/.hshrc — konfiguracja hsh (format .hk)\n"
+    s = s + "! Komentarz to cała linia od `!`; wykrzyknik po wartości jest częścią wartości.\n\n"
     s = s + "[shell]\n"
-    s = s + "default_theme  = \"hacker\"\n"
-    s = s + "history_limit  = 10000\n"
-    s = s + "errexit        = false\n"
-    s = s + "xtrace         = false\n"
-    s = s + "edit_mode      = \"emacs\"   # albo \"vi\"\n"
-    s = s + "nounset        = false\n\n"
-    s = s + "[prompt]\n"
-    s = s + "show_duration  = true\n"
-    s = s + "show_exit_code = true\n\n"
-    s = s + "[aliases]\n"
-    s = s + "ll    = \"ls -la\"\n"
-    s = s + "la    = \"ls -a\"\n"
-    s = s + "l     = \"ls -l\"\n"
-    s = s + "grep  = \"grep --color=auto\"\n"
-    s = s + "diff  = \"diff --color=auto\"\n"
-    s = s + "mkdir = \"mkdir -p\"\n"
-    s = s + "gs    = \"git status\"\n"
-    s = s + "ga    = \"git add\"\n"
-    s = s + "gc    = \"git commit -m\"\n"
-    s = s + "gp    = \"git push\"\n"
-    s = s + "gl    = \"git log --oneline --graph --decorate\"\n"
-    s = s + "gd    = \"git diff\"\n"
-    s = s + "gco   = \"git checkout\"\n"
-    s = s + "gb    = \"git branch\"\n"
-    s = s + "cb    = \"cargo build\"\n"
-    s = s + "cr    = \"cargo run\"\n"
-    s = s + "ct    = \"cargo test\"\n"
-    s = s + "cc    = \"cargo check\"\n"
-    s = s + "cls   = \"clear\"\n"
-    s = s + "q     = \"exit\"\n"
-    s = s + "h     = \"history\"\n"
-    s = s + "j     = \"jobs\"\n\n"
-    s = s + "[env]\n"
-    s = s + "# EDITOR = \"nano\"\n"
-    s = s + "# VISUAL = \"nano\"\n"
-    s = s + "# PAGER  = \"less\"\n\n"
-    s = s + "[completion]\n"
-    s = s + "show_hidden     = false\n"
-    s = s + "max_completions = 20\n\n"
+    s = s + "-> theme                => hacker\n"
+    s = s + "-> edit_mode            => emacs\n"
+    s = s + "-> history_limit        => 10000\n"
+    s = s + "-> history_ignore_space => true\n"
+    s = s + "-> autocd               => true\n"
+    s = s + "-> audit_log            => true\n"
+    s = s + "! -> source             => [\"~/.hshrc.sh\"]\n\n"
     s = s + "[safety]\n"
-    s = s + "confirm_dangerous = true\n"
-    s = s + "# deny_commands = \"nc, telnet, ncat\"\n\n"
+    s = s + "-> confirm_dangerous => true\n\n"
+    s = s + "[aliases]\n"
+    s = s + "-> ll => ls -lah --color=auto\n"
+    s = s + "-> la => ls -A --color=auto\n\n"
     s = s + "[scripts]\n"
-    s = s + "auto_chmod = true\n"
+    s = s + "! -> script1 => apt update\n"
+    s = s + "! -> upgrade => [\"sudo apt update\", \"sudo apt upgrade\"]\n\n"
+    s = s + "[env]\n"
+    s = s + "! -> EDITOR => nvim\n\n"
+    s = s + "[hooks]\n"
+    s = s + "! -> chpwd => ls\n\n"
+    s = s + "[prompt]\n"
+    s = s + "! -> format => " + sys::braced("time") + " " + sys::braced("dir") + sys::braced("git") + sys::braced("status") + " " + sys::braced("char") + " \n"
     return s
 end
 
-;; Self-contained (no struct param) for the same reason as
-;; `hsh_util::write_raw` — see README.md's porting notes.
+;; stary `~/.hshrc` w stylu INI (`klucz = wartość`) przepisujemy na `.hk`; kopia w `.hshrc.ini.bak`
+pub fn migrate_ini(path: string) is
+    if !sys::is_file(path) is return end
+    let text: string = sys::read_file(path)
+    let lines: [string] = text.split("\n")
+    let mut old: bool = false
+    let mut i: int = 0
+    while i < lines.len() is
+        let t: string = lines[i].trim()
+        i += 1
+        if t.starts_with("->") is return end
+        if t != "" && !t.starts_with("#") && !t.starts_with(";;") && !t.starts_with("!") && !t.starts_with("[") && t.index_of("=") > 0 is old = true end
+    end
+    if !old is return end
+    let mut out: [string] = ["! ~/.hshrc — przeniesione automatycznie z formatu INI (kopia: .hshrc.ini.bak)", ""]
+    i = 0
+    while i < lines.len() is
+        let t: string = lines[i].trim()
+        i += 1
+        if t == "" is out.push("")
+        elsif t.starts_with("#") || t.starts_with(";;") is out.push("! " + t)
+        elsif t.starts_with("[") is out.push(t)
+        else is
+            let eq: int = t.index_of("=")
+            if eq <= 0 is continue end
+            let key: string = t[0..eq].trim()
+            let mut v: string = t[eq + 1..t.len()].trim()
+            if v.starts_with("\"") is
+                let close: int = v[1..v.len()].index_of("\"")
+                if close >= 0 is v = v[1..close + 1] end
+            elsif v.starts_with("'") is
+                let close: int = v[1..v.len()].index_of("'")
+                if close >= 0 is v = v[1..close + 1] end
+            elsif v.index_of(" #") >= 0 is
+                v = v[0..v.index_of(" #")].trim()
+            end
+            if v == "" is continue end
+            let mut name: string = key
+            if key.contains(".") is name = "\"" + key + "\"" end
+            if key == "default_theme" is name = "theme" end
+            out.push("-> " + name + " => " + v)
+        end
+    end
+    sys::rename(path, path + ".ini.bak")
+    sys::write_private(path, out.join("\n") + "\n")
+    sys::err_line("hsh: przepisano ~/.hshrc na format .hk (stary plik: ~/.hshrc.ini.bak)")
+end
+
 pub fn ensure_hshrc_exists(path: string) is
-    if fs::exists(path) is return end
+    if sys::is_file(path) is
+        migrate_ini(path)
+        return
+    end
     fs::write(path, default_hshrc_text())
 end
