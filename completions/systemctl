@@ -1,0 +1,27 @@
+# systemctl
+status	stan jednostki
+start	uruchom
+stop	zatrzymaj
+restart	uruchom ponownie
+reload	przeładuj konfigurację
+enable	włącz przy starcie
+disable	wyłącz przy starcie
+mask
+unmask
+is-active
+is-enabled
+cat	pokaż plik jednostki
+edit
+show
+list-units	aktywne jednostki
+list-unit-files
+list-timers
+daemon-reload
+reboot
+poweroff
+suspend
+--user	jednostki użytkownika
+--now
+
+[status start stop restart reload enable disable mask unmask is-active is-enabled cat edit show]
+!systemctl list-unit-files --no-legend --no-pager 2>/dev/null | awk '{print $1}'
