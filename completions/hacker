@@ -1,0 +1,44 @@
+# hacker
+install	instaluj przez APT
+remove	usuń przez APT
+flatpak-install	instaluj Flatpak
+flatpak-remove	usuń Flatpak
+flatpak-update	aktualizuj Flatpaki
+update	pełna aktualizacja systemu
+unpack	zainstaluj zestaw
+pack	usuń zestaw
+run	uruchom narzędzie
+system	narzędzia systemowe
+enter	wejdź do kontenera
+remove-container	usuń kontener
+help	pomoc (TUI)
+docs	dokumentacja (TUI)
+game	Hacker Adventure
+ascii
+shell
+hacker-lang
+
+[unpack pack]
+gaming
+gaming-roblox
+devtools
+emulators
+cybersecurity
+gs
+nvidia-drivers
+
+[run]
+update-system
+check-updates
+steam
+Hacker-Term
+HackerOS-Apps
+hacker-launcher
+hackeros-game-mode
+update-hackeros
+
+[system]
+logs
+
+[update]
+--better
