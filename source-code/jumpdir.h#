@@ -1,0 +1,120 @@
+using: 2027
+;; hsh :: jumpdir — `z`: skoki do często i niedawno odwiedzanych katalogów.
+;; Baza: `~/.local/share/hsh/dirs`, linie "licznik<TAB>czas<TAB>ścieżka".
+
+mod sys
+mod state
+
+struct Dir is
+    pub rank: int
+    pub seen: int
+    pub path: string
+end
+
+fn base(sh: &mut state::Shell) -> string is return state::get(sh, "HOME") + "/.local/share/hsh" end
+
+fn load(sh: &mut state::Shell) -> [Dir] is
+    let mut out: [Dir] = []
+    let lines: [string] = sys::read_file(base(sh) + "/dirs").split("\n")
+    let mut i: int = 0
+    while i < lines.len() is
+        let p: [string] = lines[i].split("\t")
+        i += 1
+        if p.len() >= 3 && sys::is_digits(p[0]) && sys::is_digits(p[1]) is
+            out.push(Dir { rank: p[0].parse_int(), seen: p[1].parse_int(), path: p[2] })
+        end
+    end
+    return out
+end
+
+fn save(sh: &mut state::Shell, dirs: [Dir]) is
+    let mut total: int = 0
+    let mut i: int = 0
+    while i < dirs.len() is
+        total += dirs[i].rank
+        i += 1
+    end
+    ;; starzenie: gdy suma rośnie, wszystkie liczniki maleją, a zera wypadają
+    let age: bool = total > 3000
+    let mut out: [string] = []
+    i = 0
+    while i < dirs.len() is
+        let mut d: Dir = dirs[i]
+        i += 1
+        if age is d.rank = d.rank * 9 / 10 end
+        if d.rank > 0 is out.push(to_string(d.rank) + "\t" + to_string(d.seen) + "\t" + d.path) end
+    end
+    sys::mkdirs(base(sh))
+    sys::write_private(base(sh) + "/dirs.tmp", out.join("\n") + "\n")
+    sys::rename(base(sh) + "/dirs.tmp", base(sh) + "/dirs")
+end
+
+pub fn visit(sh: &mut state::Shell, path: string) is
+    if path == state::get(sh, "HOME") || path == "/" || path.contains("\n") || path.contains("\t") is return end
+    let mut dirs: [Dir] = load(sh)
+    let mut i: int = 0
+    let mut found: bool = false
+    while i < dirs.len() is
+        if dirs[i].path == path is
+            let mut d: Dir = dirs[i]
+            d.rank += 1
+            d.seen = sys::epoch()
+            dirs[i] = d
+            found = true
+        end
+        i += 1
+    end
+    if !found is dirs.push(Dir { rank: 1, seen: sys::epoch(), path: path }) end
+    save(sh, dirs)
+end
+
+fn score(d: Dir, now: int) -> int is
+    let age: int = now - d.seen
+    if age < 3600 is return d.rank * 16 end
+    if age < 86400 is return d.rank * 8 end
+    if age < 604800 is return d.rank * 2 end
+    return d.rank
+end
+
+;; wszystkie słowa po kolei w ścieżce, bez względu na wielkość liter; ostatnie w nazwie katalogu
+fn matches(path: string, terms: [string]) -> bool is
+    let mut rest: string = path.to_lower()
+    let mut i: int = 0
+    while i < terms.len() is
+        let at: int = rest.index_of(terms[i].to_lower())
+        if at < 0 is return false end
+        rest = rest[at + terms[i].len()..rest.len()]
+        i += 1
+    end
+    if terms.len() == 0 is return true end
+    let last: string = terms[terms.len() - 1].to_lower()
+    if last.contains("/") is return true end
+    let parts: [string] = path.to_lower().split("/")
+    return parts[parts.len() - 1].contains(last)
+end
+
+;; dopasowane ścieżki od najlepszej
+pub fn ranked(sh: &mut state::Shell, terms: [string]) -> [string] is
+    let dirs: [Dir] = load(sh)
+    let now: int = sys::epoch()
+    let mut paths: [string] = []
+    let mut scores: [int] = []
+    let mut i: int = 0
+    while i < dirs.len() is
+        let d: Dir = dirs[i]
+        i += 1
+        if !matches(d.path, terms) || !sys::is_dir(d.path) is continue end
+        let sc: int = score(d, now)
+        paths.push(d.path)
+        scores.push(sc)
+        let mut j: int = paths.len() - 1
+        while j > 0 && scores[j - 1] < sc is
+            paths[j] = paths[j - 1]
+            scores[j] = scores[j - 1]
+            j -= 1
+        end
+        paths[j] = d.path
+        scores[j] = sc
+    end
+    return paths
+end
