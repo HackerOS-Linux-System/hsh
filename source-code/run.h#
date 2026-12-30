@@ -130,6 +130,10 @@ fn dispatch(sh: &mut state::Shell, n: parse::Node) is
         if (k == "and" && sh.status == 0) || (k == "or" && sh.status != 0) is run_node(sh, n.kids[1]) end
         return
     end
+    if k == "time" is
+        run_time(sh, n)
+        return
+    end
     if k == "if" is
         run_if(sh, n)
     elsif k == "while" || k == "until" is
@@ -166,6 +170,79 @@ fn dispatch(sh: &mut state::Shell, n: parse::Node) is
         end
         if !(k == "pipe" && n.flag) is failed(sh) end
     end
+end
+
+fn seconds(ms: int, posix: bool) -> string is
+    let mut frac: string = to_string(ms % 1000)
+    while frac.len() < 3 is frac = "0" + frac end
+    if posix is return to_string(ms / 1000) + "." + frac[0..2] end
+    return to_string(ms / 60000) + "m" + to_string((ms / 1000) % 60) + "." + frac + "s"
+end
+
+fn run_time(sh: &mut state::Shell, n: parse::Node) is
+    let wall: int = sys::now_ms()
+    let user: int = sys::cpu_ms(false)
+    let system: int = sys::cpu_ms(true)
+    if n.kids.len() > 0 is run_node(sh, n.kids[0]) else is sh.status = 0 end
+    sys::flush()
+    let mut head: string = "\n"
+    let mut tab: string = "\t"
+    if n.flag is
+        head = ""
+        tab = " "
+    end
+    sys::err_line(head + "real" + tab + seconds(sys::now_ms() - wall, n.flag))
+    sys::err_line("user" + tab + seconds(sys::cpu_ms(false) - user, n.flag))
+    sys::err_line("sys" + tab + seconds(sys::cpu_ms(true) - system, n.flag))
+end
+
+;; `trap ... DEBUG`: przed każdym poleceniem prostym (w funkcjach nie)
+fn debug_trap(sh: &mut state::Shell, text: string) is
+    if sh.traps.len() == 0 || sh.in_debug || sh.calls > 0 || sh.in_hook is return end
+    let t: int = state::find(sh.traps, "DEBUG")
+    if t < 0 is return end
+    sh.in_debug = true
+    state::set(sh, "BASH_COMMAND", text)
+    run_trap(sh, sh.trapcmds[t])
+    sh.in_debug = false
+end
+
+;; hooki `precmd` / `preexec` / `chpwd`: wpisy z konfiguracji, potem funkcja o tej nazwie
+pub fn run_hook(sh: &mut state::Shell, name: string, args: [string]) is
+    if !sh.interactive || sh.in_hook is return end
+    let fi: int = state::find_func(sh, name)
+    if fi < 0 && state::find(sh.hook_names, name) < 0 is return end
+    sh.in_hook = true
+    let status: int = sh.status
+    let old: [string] = sh.args
+    let src: int = sh.src_id
+    let abort: bool = sh.abort
+    sh.src_id = 0
+    sh.abort = false
+    sh.args = args
+    let mut i: int = 0
+    while i < sh.hook_names.len() && sh.running is
+        if sh.hook_names[i] == name is
+            sh.abort = false
+            run_source(sh, sh.hook_cmds[i])
+        end
+        i += 1
+    end
+    if fi >= 0 && sh.running is
+        let mut argv: [string] = [name]
+        i = 0
+        while i < args.len() is
+            argv.push(args[i])
+            i += 1
+        end
+        sh.abort = false
+        call_function(sh, fi, argv)
+    end
+    sh.args = old
+    sh.src_id = src
+    sh.abort = abort
+    if sh.running is sh.status = status end
+    sh.in_hook = false
 end
 
 fn run_cond(sh: &mut state::Shell, n: parse::Node) is
@@ -244,8 +321,10 @@ fn run_compound(sh: &mut state::Shell, n: parse::Node) is
     if n.kind == "group" is
         run_node(sh, n.kids[0])
     elsif n.kind == "cond" is
+        debug_trap(sh, "[[ " + n.words.join(" ") + " ]]")
         sh.status = cond::eval(sh, n.words)
     elsif n.kind == "arith" is
+        debug_trap(sh, "((" + n.name + "))")
         let v: int = arith_value(sh, n.name)
         if !sh.abort is
             if v != 0 is sh.status = 0 else is sh.status = 1 end
@@ -632,6 +711,7 @@ end
 
 pub fn describe(n: parse::Node) -> string is
     if n.kind == "cmd" is return n.words.join(" ") end
+    if n.kind == "time" && n.kids.len() > 0 is return "time " + describe(n.kids[0]) end
     let mut parts: [string] = []
     let mut i: int = 0
     while i < n.kids.len() is
@@ -867,6 +947,28 @@ pub fn assign_word(sh: &mut state::Shell, w: string) is
     end
     if raw == "~" || raw.starts_with("~/") is raw = state::get(sh, "HOME") + raw[1..raw.len()] end
     let mut val: string = expand::single(sh, raw)
+    let mut add: bool = append
+    let mut base_name: string = name
+    if br > 0 is base_name = name[0..br] end
+    if sh.ints.len() > 0 && state::find(sh.ints, state::resolve(sh, base_name)) >= 0 is
+        let (v, err) = arith::eval(sh, val)
+        if err != "" is
+            state::report(sh, err)
+            sh.status = 1
+            return
+        end
+        let mut total: int = v
+        if append is
+            let mut old: string = state::get(sh, base_name)
+            if br > 0 is
+                let (o, _f) = state::elem(sh, base_name, expand::single(sh, name[br + 1..name.len() - 1]))
+                old = o
+            end
+            if state::is_number(old) is total += old.parse_int() end
+            add = false
+        end
+        val = to_string(total)
+    end
     if br > 0 is
         let base: string = name[0..br]
         let mut key: string = name[br + 1..name.len() - 1]
@@ -882,13 +984,13 @@ pub fn assign_word(sh: &mut state::Shell, w: string) is
             end
             key = to_string(v)
         end
-        if append is
+        if add is
             let (old, _ok) = state::elem(sh, base, key)
             val = old + val
         end
         state::set_elem(sh, base, key, val)
     else is
-        if append is val = state::get(sh, name) + val end
+        if add is val = state::get(sh, name) + val end
         state::set(sh, name, val)
     end
     if sh.xtrace is sys::err_line("+ " + name + "=" + val) end
@@ -909,6 +1011,8 @@ fn run_cmd(sh: &mut state::Shell, n: parse::Node) is
             return
         end
     end
+
+    if sh.traps.len() > 0 is debug_trap(sh, n.words.join(" ")) end
 
     sh.cmdsub_status = 0
     let mut rest: [string] = []
@@ -1002,6 +1106,14 @@ fn run_cmd(sh: &mut state::Shell, n: parse::Node) is
             j += 1
         end
         return
+    end
+
+    ;; autocd: sama nazwa katalogu przechodzi do niego
+    if sh.autocd && sh.interactive && argv.len() == 1 && n.redirs.len() == 0 && first == 0 && sys::is_dir(name) is
+        if name.contains("/") || name.starts_with(".") || builtins::find_in_path(sh, name) == "" is
+            builtins::run_builtin(sh, ["cd", name])
+            return
+        end
     end
 
     if !allowed(sh, argv) is
@@ -1179,6 +1291,16 @@ fn unwind_locals(sh: &mut state::Shell, mark: int, amark: int) is
     let mut k: int = sh.lnames.len() - 1
     while k >= mark is
         let lname: string = sh.lnames[k]
+        state::drop_ref(sh, lname)
+        if sh.lhad[k].starts_with("n") is
+            sh.refs.push(lname)
+            sh.targets.push(sh.lhad[k][1..sh.lhad[k].len()])
+            sh.lnames = state::without(sh.lnames, k)
+            sh.lvals = state::without(sh.lvals, k)
+            sh.lhad = state::without(sh.lhad, k)
+            k -= 1
+            continue
+        end
         if state::find_array(sh, lname) >= 0 || sh.lhad[k] == "" is state::unset(sh, lname) end
         if sh.lhad[k] == "1" is
             state::set(sh, lname, sh.lvals[k])
