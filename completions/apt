@@ -1,0 +1,31 @@
+# apt
+update	odśwież listę pakietów
+upgrade	zaktualizuj pakiety
+full-upgrade	aktualizacja z usuwaniem pakietów
+install	zainstaluj
+reinstall	zainstaluj ponownie
+remove	usuń
+purge	usuń razem z konfiguracją
+autoremove	usuń zbędne zależności
+search	szukaj
+show	szczegóły pakietu
+list	lista pakietów
+policy	wersje i źródła
+depends
+rdepends
+download
+clean
+autoclean
+edit-sources
+-y	odpowiadaj tak
+--no-install-recommends
+
+[install reinstall show policy depends rdepends download]
+!apt-cache pkgnames 2>/dev/null | head -n 100000 | grep -v "^lib" 
+
+[remove purge]
+!dpkg-query -W -f='${Package}\n' 2>/dev/null
+
+[list]
+--installed
+--upgradable
