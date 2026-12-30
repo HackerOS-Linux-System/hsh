@@ -1,0 +1,220 @@
+using: 2027
+;; hsh :: engine — prywatny zsh jako edytor linii. Daje prawdziwe ZLE (zsh-autosuggestions,
+;; zsh-syntax-highlighting, motywy) i compsys; polecenia wykonuje hsh.
+
+mod sys
+mod state
+mod assets
+mod plugins
+mod runtime
+mod complete
+mod run
+
+pub struct Engine is
+    pub up: bool
+    pub pid: int
+    pub rfd: int
+    pub wfd: int
+    pub tty: int          ;; tryb terminala ustawiony przez ZLE
+    pub sig: string       ;; po zmianie wtyczek silnik startuje od nowa
+    pub names: string     ;; ostatnio wysłane aliasy i funkcje
+    pub path: string
+end
+
+pub fn none() -> Engine is
+    return Engine { up: false, pid: 0, rfd: -1, wfd: -1, tty: 0, sig: "", names: "", path: "" }
+end
+
+pub fn signature(sh: &mut state::Shell) -> string is
+    return to_string(sh.edit_vi) + "\n" + sys::read_file(plugins::root(sh) + "/state.tsv")
+end
+
+;; `[shell] -> editor`: auto (domyślnie) | zsh | hsh
+pub fn wanted(sh: &mut state::Shell) -> bool is
+    if sh.editor == "hsh" || sh.restricted is return false end
+    if runtime::zsh(sh) == "" is return false end
+    if sh.editor == "zsh" is return true end
+    let st: plugins::Store = plugins::load(sh)
+    let mut i: int = 0
+    while i < st.list.len() is
+        let e: plugins::Installed = st.list[i]
+        i += 1
+        if e.enabled && (e.kind == "plugin" || e.kind == "completion" || st.theme == e.name) is return true end
+    end
+    return false
+end
+
+pub fn start(sh: &mut state::Shell) -> Engine is
+    let zdot: string = plugins::root(sh) + "/engine"
+    sys::mkdirs(zdot)
+    sys::write_private(zdot + "/.zshrc", assets::zsh_script("engine"))
+    let lists: plugins::Lists = plugins::engine_lists(sh)
+    let zsh: string = runtime::zsh(sh)
+    let fpath: string = runtime::fpath(sh)
+    let (up_r, up_w) = sys::pipe()
+    let (down_r, down_w) = sys::pipe()
+    let pid: int = sys::fork()
+    if pid == 0 is
+        sys::setpgid(0, 0)
+        sys::give_terminal(sys::getpgrp())
+        sys::reset_signals()
+        sys::close(up_r)
+        sys::close(down_w)
+        sys::dup2(up_w, 30)
+        sys::dup2(down_r, 31)
+        sys::close(up_w)
+        sys::close(down_r)
+        sys::setenv("ZDOTDIR", zdot)
+        if fpath != "" is sys::setenv("FPATH", fpath) end
+        sys::setenv("HSH_ENG_FPATH", lists.fpath)
+        sys::setenv("HSH_ENG_PLUGINS", lists.plugins)
+        sys::setenv("HSH_ENG_THEME", lists.theme)
+        sys::setenv("HSH_ENG_OMZ", lists.omz)
+        sys::setenv("HSH_ENG_HIST", sh.history_path)
+        let mut vi: string = "0"
+        if sh.edit_vi is vi = "1" end
+        sys::setenv("HSH_ENG_VI", vi)
+        let mut ig: string = "0"
+        if sh.ignore_space is ig = "1" end
+        sys::setenv("HSH_ENG_IGNORE_SPACE", ig)
+        sys::exec([zsh, "-i", "+m"])
+        sys::exit_now(127)
+    end
+    sys::close(up_w)
+    sys::close(down_r)
+    sys::cloexec(up_r)
+    sys::cloexec(down_w)
+    if pid < 0 is return none() end
+    sys::setpgid(pid, pid)
+    sys::give_terminal(pid)
+    return Engine { up: true, pid: pid, rfd: up_r, wfd: down_w, tty: 0, sig: signature(sh), names: "", path: "" }
+end
+
+;; następne pytanie silnika; "" = silnik się zakończył
+pub fn read(e: &mut Engine) -> string is
+    return sys::read_record(e.rfd)
+end
+
+pub fn send(e: &mut Engine, code: string) is
+    sys::write_fd(e.wfd, code + "\x1e")
+end
+
+;; hsh przejmuje terminal na czas wykonania polecenia
+pub fn take(sh: &mut state::Shell, e: &mut Engine) is
+    e.tty = sys::tty_save()
+    sys::give_terminal(sys::getpgrp())
+    sys::tty_restore(sh.tty)
+end
+
+pub fn give_back(e: &mut Engine) is
+    sys::flush()
+    ;; wyjście bez końca linii dostaje znacznik `%`, żeby nie zniknęło
+    let mut pad: string = " "
+    let cols: int = sys::cols()
+    while pad.len() < cols - 1 is pad = pad + pad end
+    sys::out("\x1b[7m%\x1b[27m" + pad[0..cols - 1] + "\r\x1b[K")
+    sys::flush()
+    sys::tty_restore(e.tty)
+    sys::give_terminal(e.pid)
+    sys::kill(e.pid, 28)     ;; SIGWINCH: rozmiar mógł się zmienić
+end
+
+pub fn stop(sh: &mut state::Shell, e: &mut Engine) is
+    if !e.up is return end
+    sys::kill(e.pid, 9)
+    sys::wait(e.pid, false)
+    sys::close(e.rfd)
+    sys::close(e.wfd)
+    sys::give_terminal(sys::getpgrp())
+    sys::tty_restore(sh.tty)
+    e.up = false
+end
+
+;; tekst z sekwencjami ANSI -> PROMPT zsh (`%%`, a sterujące w `%{ %}`)
+pub fn zsh_prompt(s: string) -> string is
+    let mut out: string = ""
+    let n: int = s.len()
+    let mut i: int = 0
+    let mut from: int = 0
+    while i < n is
+        let b: int = sys::ord(s, i)
+        if b == 37 is
+            out = out + s[from..i] + "%%"
+            i += 1
+            from = i
+        elsif b == 27 is
+            let mut j: int = i + 1
+            if j < n && sys::ord(s, j) == 93 is
+                while j < n && sys::ord(s, j) != 7 is j += 1 end
+            else is
+                j += 1
+                while j < n && (sys::ord(s, j) < 64 || sys::ord(s, j) > 126) is j += 1 end
+            end
+            if j < n is j += 1 end
+            out = out + s[from..i] + "%{{" + s[i..j] + "%}}"
+            i = j
+            from = i
+        else is
+            i += 1
+        end
+    end
+    return out + s[from..n]
+end
+
+;; stan powłoki jako kod zsh
+pub fn sync(sh: &mut state::Shell, e: &mut Engine, prompt: string) -> string is
+    let mut code: [string] = []
+    code.push("_hsh_status=" + to_string(sh.status))
+    let here: string = sys::cwd()
+    code.push("[[ $PWD == " + plugins::sq(here) + " ]] || builtin cd -- " + plugins::sq(here))
+    let path: string = state::get(sh, "PATH")
+    if path != e.path is
+        e.path = path
+        code.push("export PATH=" + plugins::sq(path))
+    end
+    ;; aliasy i funkcje hsh: do podświetlania i uzupełniania, zsh ich nie wykonuje
+    let mut names: [string] = []
+    let mut i: int = 0
+    while i < sh.anames.len() is
+        if plugins::good_name(sh.anames[i]) is names.push("alias -- " + sh.anames[i] + "=" + plugins::sq(sh.avals[i])) end
+        i += 1
+    end
+    let known: [string] = complete::commands(sh)
+    let builtin: [string] = ["hsh-theme", "hsh-settings", "hsh-store", "hsh-reload", "hsh-scripts", "hsh-hook",
+                             "hsh-audit", "hsh-version", "z"]
+    i = 0
+    while i < builtin.len() is
+        names.push("(( $+aliases[" + builtin[i] + "] || $+functions[" + builtin[i] + "] )) || functions[" + builtin[i] + "]=:")
+        i += 1
+    end
+    i = 0
+    while i < sh.funcs.len() is
+        let f: string = sh.funcs[i].name
+        if plugins::good_name(f) is names.push("(( $+functions[" + f + "] )) || functions[" + f + "]=:") end
+        i += 1
+    end
+    let joined: string = names.join("\n")
+    if joined != e.names is
+        e.names = joined
+        code.push(joined)
+    end
+    code.push("_hsh_mine=" + plugins::sq(zsh_prompt(prompt)))
+    code.push("rehash")
+    return code.join("\n")
+end
+
+;; kandydaci z uzupełniania hsh
+pub fn candidates(sh: &mut state::Shell, line: string) -> string is
+    let c: complete::Result = complete::complete(sh, line, complete::commands(sh))
+    let mut items: [string] = []
+    let mut descs: [string] = []
+    let mut i: int = 0
+    while i < c.items.len() && i < 500 is
+        items.push(plugins::sq(c.items[i]))
+        let mut d: string = c.items[i]
+        if i < c.descs.len() && c.descs[i] != "" is d = d + "  -- " + c.descs[i] end
+        descs.push(plugins::sq(d))
+        i += 1
+    end
+    return "_hsh_cand=(" + items.join(" ") + ")\n_hsh_desc=(" + descs.join(" ") + ")"
+end
