@@ -1,0 +1,348 @@
+using: 2027
+;; hsh :: hk — natywny parser formatu `.hk` (bez bibliotek dynamicznych, bo hsh bywa powłoką logowania).
+;; Sekcje, `-> klucz => wartość`, zagnieżdżanie myślnikami i kropkami, klucze w cudzysłowie,
+;; tablice jedno- i wieloliniowe, komentarze `!` (tylko cała linia), `${env:X}` i `${sekcja.klucz}`.
+
+mod sys
+
+pub struct Entry is
+    pub section: string
+    pub key: string          ;; ścieżka wewnątrz sekcji, części łączone kropką
+    pub value: string        ;; dla tablicy: elementy złączone nową linią
+    pub items: [string]
+    pub list: bool
+    pub line: int
+end
+
+pub struct Doc is
+    pub entries: [Entry]
+    pub errors: [string]
+end
+
+fn none() -> [string] is
+    let a: [string] = []
+    return a
+end
+
+fn dq() -> string is return "\"" end
+
+;; zdejmuje cudzysłowy tylko wtedy, gdy obejmują CAŁĄ wartość
+fn unquote(v: string) -> string is
+    let n: int = v.len()
+    if n < 2 || !v.starts_with(dq()) || !v.ends_with(dq()) is return v end
+    let mut out: string = ""
+    let mut i: int = 1
+    while i < n - 1 is
+        let c: string = v[i..i + 1]
+        if c == "\\" && i + 1 < n - 1 is
+            let d: string = v[i + 1..i + 2]
+            if d == "n" is out = out + "\n"
+            elsif d == "t" is out = out + "\t"
+            elsif d == "r" is out = out + sys::chr(13)
+            elsif d == "\\" || d == dq() is out = out + d
+            else is out = out + c + d end
+            i += 2
+        elsif c == dq() is
+            return v          ;; `"a" && "b"` to nie jest jeden napis
+        else is
+            out = out + c
+            i += 1
+        end
+    end
+    return out
+end
+
+;; o ile nawiasów `[` jest więcej niż `]` (poza cudzysłowami)
+fn depth_of(v: string) -> int is
+    let mut d: int = 0
+    let mut q: bool = false
+    let mut i: int = 0
+    while i < v.len() is
+        let c: string = v[i..i + 1]
+        if c == "\\" is
+            i += 2
+            continue
+        end
+        if c == dq() is q = !q
+        elsif !q && c == "[" is d += 1
+        elsif !q && c == "]" is d -= 1 end
+        i += 1
+    end
+    return d
+end
+
+;; dzieli wnętrze tablicy po przecinkach najwyższego poziomu
+fn split_items(body: string, out: &mut [string]) is
+    let mut d: int = 0
+    let mut q: bool = false
+    let mut start: int = 0
+    let mut i: int = 0
+    let n: int = body.len()
+    while i <= n is
+        let mut c: string = ","
+        if i < n is c = body[i..i + 1] end
+        if c == "\\" && i < n is
+            i += 2
+            continue
+        end
+        if c == dq() is q = !q
+        elsif !q && c == "[" is d += 1
+        elsif !q && c == "]" is d -= 1 end
+        if (c == "," && d <= 0 && !q) || i == n is
+            let mut e: int = i
+            if e > n is e = n end
+            let item: string = body[start..e].trim()
+            if item != "" is out.push(unquote(item)) end
+            start = i + 1
+        end
+        i += 1
+    end
+end
+
+fn starts_key(t: string) -> int is
+    let mut i: int = 0
+    while i < t.len() && t[i..i + 1] == "-" is i += 1 end
+    return i
+end
+
+pub fn parse(text: string) -> Doc is
+    let entries: [Entry] = []
+    let mut doc: Doc = Doc { entries: entries, errors: none() }
+    let lines: [string] = text.split("\n")
+    let mut section: string = ""
+    let mut stack: [string] = []          ;; nazwy otwartych map
+    let mut i: int = 0
+    while i < lines.len() is
+        let mut t: string = lines[i].trim()
+        let at: int = i + 1
+        i += 1
+        if t == "" || t.starts_with("!") is continue end
+        if t.starts_with("[") is
+            if !t.ends_with("]") || t.len() < 3 is
+                doc.errors.push("linia " + to_string(at) + ": błędny nagłówek sekcji")
+                section = ""
+                continue
+            end
+            section = t[1..t.len() - 1].trim()
+            stack = none()
+            continue
+        end
+        let dashes: int = starts_key(t)
+        let mut rest: string = t[dashes..t.len()].trim()
+        if dashes == 0 || !rest.starts_with(">") is
+            doc.errors.push("linia " + to_string(at) + ": oczekiwano `-> klucz => wartość`")
+            continue
+        end
+        if section == "" is
+            doc.errors.push("linia " + to_string(at) + ": klucz przed pierwszą sekcją")
+            continue
+        end
+        rest = rest[1..rest.len()].trim()
+        if dashes > stack.len() + 1 is
+            doc.errors.push("linia " + to_string(at) + ": pominięty poziom zagnieżdżenia")
+            continue
+        end
+        let mut key: string = ""
+        let mut literal: bool = false
+        if rest.starts_with(dq()) is
+            let close: int = rest[1..rest.len()].index_of(dq())
+            if close >= 0 is
+                key = rest[1..close + 1]
+                rest = rest[close + 2..rest.len()].trim()
+                literal = true
+            end
+        end
+        let arrow: int = rest.index_of("=>")
+        let mut value: string = ""
+        let mut is_map: bool = arrow < 0
+        if arrow >= 0 is
+            value = rest[arrow + 2..rest.len()].trim()
+            if !literal is key = rest[0..arrow].trim() end
+        elsif !literal is
+            key = rest
+        end
+        if key == "" is
+            doc.errors.push("linia " + to_string(at) + ": brak nazwy klucza")
+            continue
+        end
+        let mut path: [string] = []
+        let mut k: int = 0
+        while k < dashes - 1 && k < stack.len() is
+            path.push(stack[k])
+            k += 1
+        end
+        path.push(key)
+        stack = path
+        if is_map is continue end
+        if value == "" is
+            doc.errors.push("linia " + to_string(at) + ": pusta wartość")
+            continue
+        end
+        let full: string = path.join(".")
+        let mut items: [string] = []
+        let mut list: bool = false
+        if value.starts_with("[") && depth_of(value) > 0 is
+            ;; tablica wieloliniowa: jeden element na linię
+            list = true
+            split_items(value[1..value.len()], &mut items)
+            let mut open: int = depth_of(value)
+            while i < lines.len() && open > 0 is
+                let l: string = lines[i].trim()
+                i += 1
+                if l == "" || l.starts_with("!") is continue end
+                open += depth_of(l)
+                if open <= 0 is
+                    split_items(l[0..l.len() - 1], &mut items)
+                else is
+                    split_items(l, &mut items)
+                end
+            end
+            if open > 0 is doc.errors.push("linia " + to_string(at) + ": niezamknięta tablica") end
+            value = items.join("\n")
+        elsif value.starts_with("[") && value.ends_with("]") && !value.starts_with("[ ") && !value.starts_with("[[") is
+            list = true
+            split_items(value[1..value.len() - 1], &mut items)
+            value = items.join("\n")
+        else is
+            value = unquote(value)
+            items.push(value)
+        end
+        let mut dup: bool = false
+        let mut j: int = 0
+        while j < doc.entries.len() is
+            if doc.entries[j].section == section && doc.entries[j].key == full is dup = true end
+            j += 1
+        end
+        if dup is
+            doc.errors.push("linia " + to_string(at) + ": powtórzony klucz " + full)
+            continue
+        end
+        doc.entries.push(Entry { section: section, key: full, value: value, items: items, list: list, line: at })
+    end
+    return doc
+end
+
+fn lookup(doc: &mut Doc, path: string) -> (string, bool) is
+    let mut want: string = path
+    let mut index: int = -1
+    let br: int = want.index_of("[")
+    if br > 0 && want.ends_with("]") is
+        let inside: string = want[br + 1..want.len() - 1]
+        if sys::is_digits(inside) is index = inside.parse_int() end
+        want = want[0..br]
+    end
+    let mut i: int = 0
+    while i < doc.entries.len() is
+        let e: Entry = doc.entries[i]
+        if e.section + "." + e.key == want is
+            if index >= 0 is
+                if index < e.items.len() is return (e.items[index], true) end
+                return ("", false)
+            end
+            return (e.value, true)
+        end
+        i += 1
+    end
+    return ("", false)
+end
+
+;; `${env:X}` i `${sekcja.klucz}`; samo `${X}` zostaje dla powłoki
+fn expand(doc: &mut Doc, v: string, depth: int) -> string is
+    let open: string = "$" + sys::chr(123)
+    if depth > 8 || v.index_of(open) < 0 is return v end
+    let mut out: string = ""
+    let mut i: int = 0
+    let n: int = v.len()
+    while i < n is
+        if i + 1 < n && v[i..i + 2] == open is
+            let close: int = v[i + 2..n].index_of(sys::chr(125))
+            if close > 0 is
+                let ref: string = v[i + 2..i + 2 + close]
+                if ref.starts_with("env:") is
+                    out = out + sys::getenv(ref[4..ref.len()])
+                    i += close + 3
+                    continue
+                end
+                if ref.index_of(".") > 0 is
+                    let (found, ok) = lookup(doc, ref)
+                    if ok is
+                        out = out + expand(doc, found, depth + 1)
+                        i += close + 3
+                        continue
+                    end
+                end
+            end
+        end
+        out = out + v[i..i + 1]
+        i += 1
+    end
+    return out
+end
+
+pub fn resolve(doc: &mut Doc) is
+    let mut i: int = 0
+    while i < doc.entries.len() is
+        let mut e: Entry = doc.entries[i]
+        let mut items: [string] = []
+        let mut k: int = 0
+        while k < e.items.len() is
+            items.push(expand(doc, e.items[k], 0))
+            k += 1
+        end
+        e.items = items
+        e.value = items.join("\n")
+        doc.entries[i] = e
+        i += 1
+    end
+end
+
+;; podmienia albo dopisuje `-> key => value` w sekcji, resztę pliku zostawia
+pub fn set_value(text: string, section: string, key: string, value: string) -> string is
+    let lines: [string] = text.split("\n")
+    let mut out: [string] = []
+    let mut current: string = ""
+    let mut done: bool = false
+    let line_new: string = "-> " + key + " => " + value
+    let mut i: int = 0
+    while i < lines.len() is
+        let line: string = lines[i]
+        let t: string = line.trim()
+        i += 1
+        if t.starts_with("[") && t.ends_with("]") is
+            current = t[1..t.len() - 1].trim()
+        elsif !done && current == section && t.starts_with("->") is
+            let arrow: int = t.index_of("=>")
+            if arrow > 2 && t[2..arrow].trim() == key is
+                out.push(line_new)
+                done = true
+                ;; stara tablica wieloliniowa: pomiń jej resztę
+                let mut open: int = depth_of(t[arrow + 2..t.len()].trim())
+                while open > 0 && i < lines.len() is
+                    open += depth_of(lines[i].trim())
+                    i += 1
+                end
+                continue
+            end
+        end
+        out.push(line)
+    end
+    if done is return out.join("\n") end
+    let mut added: [string] = []
+    i = 0
+    while i < out.len() is
+        added.push(out[i])
+        if !done && out[i].trim() == "[" + section + "]" is
+            added.push(line_new)
+            done = true
+        end
+        i += 1
+    end
+    if !done is
+        while added.len() > 0 && added[added.len() - 1] == "" is added = added[0..added.len() - 1] end
+        if added.len() > 0 is added.push("") end
+        added.push("[" + section + "]")
+        added.push(line_new)
+        added.push("")
+    end
+    return added.join("\n")
+end
