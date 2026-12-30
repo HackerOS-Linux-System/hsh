@@ -1,0 +1,27 @@
+# hpm
+install	zainstaluj pakiety
+remove	usuń pakiet
+autoremove	usuń osierocone zależności
+update	zaktualizuj wszystko
+switch	przełącz wersję
+rollback	przywróć poprzedni stan
+pin	zablokuj wersję
+unpin
+search	szukaj w indeksie
+info	szczegóły pakietu
+list	zainstalowane
+outdated	dostępne aktualizacje
+deps	drzewo zależności
+diff	porównaj wersje
+run	uruchom w piaskownicy
+build	zbuduj archiwum .hpm
+verify	sprawdź sumę i podpis
+dev	test lokalnego pakietu
+doctor	diagnostyka
+repair	napraw
+clean	wyczyść cache
+lock
+--release
+
+[remove switch pin unpin deps diff run verify rollback]
+!hpm list 2>/dev/null | awk 'NF && $1 ~ /^[a-z0-9]/ {print $1}'
