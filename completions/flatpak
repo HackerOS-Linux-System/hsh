@@ -1,0 +1,24 @@
+# flatpak
+install	zainstaluj
+uninstall	odinstaluj
+update	zaktualizuj
+list	zainstalowane
+search	szukaj
+info	szczegóły
+run	uruchom
+kill
+ps
+remotes
+remote-add
+remote-delete
+remote-ls
+override
+repair
+history
+permissions
+--user
+--system
+-y
+
+[run uninstall info update override kill]
+!flatpak list --app --columns=application,name 2>/dev/null
