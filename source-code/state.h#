@@ -92,6 +92,22 @@ pub struct Shell is
     pub src_names: [string]
     pub src_texts: [string]
     pub diag_seen: [string]   ;; pełny raport tylko raz na linię (ważne w pętlach)
+    pub ints: [string]        ;; zmienne z `declare -i`
+    pub refs: [string]        ;; nazwy z `declare -n` / `local -n`
+    pub targets: [string]     ;; cele tych nazw (równoległe do `refs`)
+    pub globstar: bool
+    pub autocd: bool
+    pub ignore_space: bool
+    pub audit: bool
+    pub prompt_format: string
+    pub hook_names: [string]  ;; hooki z `[hooks]` i wtyczek
+    pub hook_cmds: [string]
+    pub in_hook: bool
+    pub in_debug: bool
+    pub scripts: [string]     ;; nazwy z `[scripts]`
+    pub login: bool
+    pub editor: string
+    pub plugins: bool         ;; czy ładować wtyczki
 end
 
 pub fn empty() -> [string] is
@@ -119,6 +135,9 @@ pub fn new_shell() -> Shell is
         sec_base: sys::epoch(), ps_single: 0, ps_list: no_ints(), ps_piped: false, ps_dirty: true,
         psub_fds: no_ints(), zombies: no_ints(),
         src_id: 0, src_names: empty(), src_texts: empty(), diag_seen: empty(),
+        ints: empty(), refs: empty(), targets: empty(), globstar: false, autocd: false,
+        ignore_space: true, audit: true, prompt_format: "", hook_names: empty(), hook_cmds: empty(),
+        in_hook: false, in_debug: false, scripts: empty(), login: false, editor: "auto", plugins: true,
     }
     startup_vars(&mut sh)
     return sh
@@ -278,7 +297,65 @@ pub fn is_number(s: string) -> bool is
     return true
 end
 
-pub fn find_array(sh: &mut Shell, n: string) -> int is
+;; cel `declare -n`; zwykła nazwa zostaje bez zmian
+pub fn resolve(sh: &mut Shell, n: string) -> string is
+    if sh.refs.len() == 0 is return n end
+    let mut name: string = n
+    let mut hops: int = 0
+    while hops < 16 is
+        let at: int = find(sh.refs, name)
+        if at < 0 is return name end
+        name = sh.targets[at]
+        hops += 1
+    end
+    return name
+end
+
+pub fn drop_ref(sh: &mut Shell, n: string) is
+    let at: int = find(sh.refs, n)
+    if at < 0 is return end
+    sh.refs = without(sh.refs, at)
+    sh.targets = without(sh.targets, at)
+end
+
+;; nazwy zmiennych o danym początku, posortowane (`${!pre*}`)
+pub fn names_with_prefix(sh: &mut Shell, prefix: string) -> [string] is
+    let env: [string] = sys::env_names()
+    let mut all: [string] = []
+    let mut i: int = 0
+    while i < env.len() is
+        all.push(env[i])
+        i += 1
+    end
+    i = 0
+    while i < sh.vnames.len() is
+        all.push(sh.vnames[i])
+        i += 1
+    end
+    i = 0
+    while i < sh.arrays.len() is
+        all.push(sh.arrays[i].name)
+        i += 1
+    end
+    let mut out: [string] = []
+    i = 0
+    while i < all.len() is
+        let n: string = all[i]
+        i += 1
+        if !n.starts_with(prefix) || find(out, n) >= 0 is continue end
+        out.push(n)
+        let mut j: int = out.len() - 1
+        while j > 0 && sys::compare(out[j - 1], n) > 0 is
+            out[j] = out[j - 1]
+            j -= 1
+        end
+        out[j] = n
+    end
+    return out
+end
+
+pub fn find_array(sh: &mut Shell, n0: string) -> int is
+    let n: string = resolve(sh, n0)
     if sh.ps_dirty && n == "PIPESTATUS" is sync_pipestatus(sh) end
     let mut i: int = 0
     while i < sh.arrays.len() is
@@ -289,7 +366,8 @@ pub fn find_array(sh: &mut Shell, n: string) -> int is
 end
 
 ;; usuwa i tworzy pustą tablicę; false = tylko do odczytu
-pub fn new_array(sh: &mut Shell, n: string, assoc: bool) -> bool is
+pub fn new_array(sh: &mut Shell, n0: string, assoc: bool) -> bool is
+    let n: string = resolve(sh, n0)
     if find(sh.ro, n) >= 0 is
         report(sh, n + ": zmienna tylko do odczytu")
         sh.status = 1
@@ -300,7 +378,8 @@ pub fn new_array(sh: &mut Shell, n: string, assoc: bool) -> bool is
     return true
 end
 
-pub fn array_values(sh: &mut Shell, n: string) -> [string] is
+pub fn array_values(sh: &mut Shell, n0: string) -> [string] is
+    let n: string = resolve(sh, n0)
     let i: int = find_array(sh, n)
     if i >= 0 is return sh.arrays[i].vals end
     let mut out: [string] = []
@@ -308,7 +387,8 @@ pub fn array_values(sh: &mut Shell, n: string) -> [string] is
     return out
 end
 
-pub fn array_keys(sh: &mut Shell, n: string) -> [string] is
+pub fn array_keys(sh: &mut Shell, n0: string) -> [string] is
+    let n: string = resolve(sh, n0)
     let i: int = find_array(sh, n)
     if i >= 0 is return sh.arrays[i].keys end
     let mut out: [string] = []
@@ -316,7 +396,8 @@ pub fn array_keys(sh: &mut Shell, n: string) -> [string] is
     return out
 end
 
-pub fn elem(sh: &mut Shell, n: string, key: string) -> (string, bool) is
+pub fn elem(sh: &mut Shell, n0: string, key: string) -> (string, bool) is
+    let n: string = resolve(sh, n0)
     let i: int = find_array(sh, n)
     if i < 0 is
         if key == "0" && has_var(sh, n) is return (get(sh, n), true) end
@@ -332,7 +413,8 @@ pub fn elem(sh: &mut Shell, n: string, key: string) -> (string, bool) is
     return (a.vals[at], true)
 end
 
-pub fn set_elem(sh: &mut Shell, n: string, key: string, v: string) -> bool is
+pub fn set_elem(sh: &mut Shell, n0: string, key: string, v: string) -> bool is
+    let n: string = resolve(sh, n0)
     if find(sh.ro, n) >= 0 is
         report(sh, n + ": zmienna tylko do odczytu")
         sh.status = 1
@@ -404,11 +486,13 @@ fn drop_array(sh: &mut Shell, at: int) is
     sh.arrays = keep
 end
 
-pub fn has_var(sh: &mut Shell, n: string) -> bool is
+pub fn has_var(sh: &mut Shell, n0: string) -> bool is
+    let n: string = resolve(sh, n0)
     return find(sh.vnames, n) >= 0 || sys::hasenv(n) || find_array(sh, n) >= 0 || is_dynamic(n)
 end
 
-pub fn get(sh: &mut Shell, n: string) -> string is
+pub fn get(sh: &mut Shell, n0: string) -> string is
+    let n: string = resolve(sh, n0)
     let i: int = find(sh.vnames, n)
     if i >= 0 is return sh.vvals[i] end
     if find_array(sh, n) >= 0 is
@@ -419,7 +503,8 @@ pub fn get(sh: &mut Shell, n: string) -> string is
     return sys::getenv(n)
 end
 
-pub fn set(sh: &mut Shell, n: string, v: string) -> bool is
+pub fn set(sh: &mut Shell, n0: string, v: string) -> bool is
+    let n: string = resolve(sh, n0)
     if find(sh.ro, n) >= 0 is
         report(sh, n + ": zmienna tylko do odczytu")
         sh.status = 1
@@ -460,7 +545,8 @@ pub fn set(sh: &mut Shell, n: string, v: string) -> bool is
     return true
 end
 
-pub fn unset(sh: &mut Shell, n: string) is
+pub fn unset(sh: &mut Shell, n0: string) is
+    let n: string = resolve(sh, n0)
     if find(sh.ro, n) >= 0 is
         report(sh, n + ": zmienna tylko do odczytu")
         return
