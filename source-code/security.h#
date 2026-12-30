@@ -6,6 +6,7 @@ get [std::io] from [*]
 get [std::hash] from [*]
 get [std::process as proc] from [*]
 mod util
+mod sys
 ;; severity: "critical" | "high" (plain string tag — see README.md's
 ;; porting notes on tagged-struct-instead-of-enum in this codebase)
 
@@ -117,16 +118,42 @@ end
 ;; plaintext to ~/.hsh_history or the audit log. `sed -E`'s ERE
 ;; dialect (no `(?i)`, no `\S`) — see the module doc comment.
 
+;; `token` -> `[Tt][Oo][Kk][Ee][Nn]`
+fn ci(word: string) -> string is
+    let lower: string = "abcdefghijklmnopqrstuvwxyz"
+    let upper: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < word.len() is
+        let c: string = word[i..i + 1]
+        let at: int = lower.index_of(c)
+        if at >= 0 is out = out + "[" + upper[at..at + 1] + c + "]" else is out = out + c end
+        i += 1
+    end
+    return out
+end
+
 pub fn redact_secrets(command: string) -> string is
     let mut out = command
-    let letter_or = "[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]" +
-                    "|[Pp][Aa][Ss][Ss]|[Tt][Oo][Kk][Ee][Nn]" +
-                    "|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]" +
-                    "|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy]"
-    out = re::replace_all(out, "(--?(" + letter_or + ")[= ])[^[:space:]]+", "\\1[REDACTED]")
-    out = re::replace_all(out, "(AKIA[0-9A-Z]" + "{{16}})", "[REDACTED]")
+    let words: string = ci("password") + "|" + ci("passwd") + "|" + ci("token") +
+                        "|" + ci("secret") + "|" + ci("api") + "[_-]?" + ci("key") +
+                        "|" + ci("access") + "[_-]?" + ci("key") + "|" + ci("private") + "[_-]?" + ci("key") +
+                        "|" + ci("credential")
+    ;; wartość: w cudzysłowie albo do spacji; `$ZMIENNA` i `$(...)` to nie sekret
+    let value: string = "(\"[^\"$]*\"|'[^']*'|[^[:space:];|&\"'$()]+)"
+    out = re::replace_all(out, "(--?(" + words + ")[= ])" + value, "\\1[REDACTED]")
+    ;; `export TOKEN=...`, `DB_PASSWORD=...`
+    out = re::replace_all(out, "(^|[[:space:];|&(])([A-Za-z0-9_]*(" + words + ")[A-Za-z0-9_]*=)" + value, "\\1\\2[REDACTED]")
+    ;; samo `pass` tylko jako osobny człon nazwy (`PASS`, `DB_PASS`, `--pass`), nie `compass`
+    out = re::replace_all(out, "(--?" + ci("pass") + "[= ])" + value, "\\1[REDACTED]")
+    out = re::replace_all(out, "(^|[[:space:];|&(])(([A-Za-z0-9_]*_)?" + ci("pass") + "(_[A-Za-z0-9_]*)?=)" + value, "\\1\\2[REDACTED]")
+    out = re::replace_all(out, "(AKIA[0-9A-Z]{{16}})", "[REDACTED]")
+    ;; rozpoznawalne tokeny: GitHub, OpenAI/Anthropic, Slack, JWT
+    out = re::replace_all(out, "(gh[pousr]_[A-Za-z0-9]{{20,}}|github_pat_[A-Za-z0-9_]{{20,}}|sk-[A-Za-z0-9_-]{{20,}}|xox[abprs]-[A-Za-z0-9-]{{10,}}|eyJ[A-Za-z0-9_-]{{10,}}[.][A-Za-z0-9_-]{{10,}}[.][A-Za-z0-9_-]+)", "[REDACTED]")
+    out = re::replace_all(out, "(sshpass[[:space:]]+-p[[:space:]]*)" + value, "\\1[REDACTED]")
+    out = re::replace_all(out, "(curl[[:space:]][^;|&]*(-u|--user)[[:space:]]+[^[:space:]:]+:)" + value, "\\1[REDACTED]")
     out = re::replace_all(out,
-        "([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*([Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc])[[:space:]]+)[^[:space:]]+",
+        "([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*(([Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc]|[Tt][Oo][Kk][Ee][Nn])[[:space:]]+))[^[:space:]\"']+",
         "\\1[REDACTED]")
     out = re::replace_all(out, "([a-zA-Z]+://[^/[:space:]:]+:)[^@[:space:]]+(@)", "\\1[REDACTED]\\2")
     out = re::replace_all(out, "-----BEGIN [A-Z ]*PRIVATE KEY-----", "-----BEGIN [REDACTED] PRIVATE KEY-----")
@@ -250,7 +277,9 @@ pub fn audit_log(command: string, home: string, now_ts: int) is
     let flat = redacted.replace_all("\n", " ⏎ ")
     let hash_val = compute_entry_hash(prev, now_ts, flat)
     let entry = to_string(now_ts) + "\t" + prev + "\t" + hash_val + "\t" + flat + "\n"
-    fs::append(path, entry)
+    ;; tylko dla właściciela; starszy plik z prawami 644 też zawężamy
+    if fs::exists(path) is sys::chmod(path, 384) end
+    sys::hist_append(path, entry)
 end
 
 struct AuditVerifyResult is
