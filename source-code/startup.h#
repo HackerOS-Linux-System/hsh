@@ -1,0 +1,66 @@
+using: 2027
+;; hsh :: startup — pliki startowe: `/etc/profile`, `~/.profile`, konfiguracja `.hk`, wtyczki.
+
+mod sys
+mod state
+mod config
+mod builtins
+mod plugins
+
+fn source(sh: &mut state::Shell, path: string) is
+    if !sys::is_file(path) is return end
+    builtins::source_path(sh, path)
+    sh.status = 0
+    sh.abort = false
+end
+
+;; powłoka logowania: zmienne z `/etc/profile` (i `/etc/profile.d`) oraz z profilu użytkownika
+pub fn login(sh: &mut state::Shell) is
+    source(sh, "/etc/profile")
+    let home: string = state::get(sh, "HOME")
+    if sys::is_file(home + "/.hsh_profile") is source(sh, home + "/.hsh_profile")
+    else is source(sh, home + "/.profile") end
+end
+
+fn apply(sh: &mut state::Shell, cfg: config::HshConfig) is
+    sh.theme_name = cfg.default_theme
+    sh.errexit = cfg.errexit || sh.errexit
+    sh.xtrace = cfg.xtrace || sh.xtrace
+    sh.nounset = cfg.nounset || sh.nounset
+    sh.confirm_dangerous = cfg.confirm_dangerous
+    sh.denied = cfg.deny_commands
+    sh.edit_vi = cfg.edit_vi
+    sh.autocd = cfg.autocd
+    sh.ignore_space = cfg.ignore_space
+    sh.audit = cfg.audit_log
+    sh.prompt_format = cfg.prompt_format
+    sh.plugins = cfg.plugins
+    sh.editor = cfg.editor
+end
+
+;; konfiguracja systemowa, potem użytkownika; `rcfile` = "" oznacza `~/.hshrc`
+pub fn rc(sh: &mut state::Shell, rcfile: string) -> config::HshConfig is
+    let mut path: string = rcfile
+    if path == "" is
+        path = state::get(sh, "HOME") + "/.hshrc"
+        config::ensure_hshrc_exists(path)
+    end
+    let mut cfg: config::HshConfig = config::config_default()
+    let empty: [string] = []
+    sh.hook_names = empty
+    sh.hook_cmds = state::empty()
+    sh.scripts = state::empty()
+    config::load_into(sh, &mut cfg, "/etc/hsh/hshrc")
+    config::load_into(sh, &mut cfg, path)
+    apply(sh, cfg)
+    let mut i: int = 0
+    while i < cfg.sources.len() is
+        let mut f: string = cfg.sources[i]
+        if f.starts_with("~/") is f = state::get(sh, "HOME") + f[1..f.len()] end
+        source(sh, f)
+        i += 1
+    end
+    if cfg.plugins is plugins::load_enabled(sh) end
+    sh.status = 0
+    return cfg
+end
