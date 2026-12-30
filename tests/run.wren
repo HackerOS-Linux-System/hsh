@@ -28,7 +28,7 @@ var dir = Path.dirname(Path.resolve(Process.allArguments[1]))
 
 var cases = []
 // pliki z przypadkami mogą mieć rozszerzenie .sh albo .wren
-for (name in ["cases", "more", "compat"]) {
+for (name in ["cases", "more", "compat", "new"]) {
   var file = Path.join(dir, name + ".sh")
   if (!Fs.isFile(file)) file = Path.join(dir, name + ".wren")
   if (!Fs.isFile(file)) {
