@@ -21,6 +21,7 @@ pub struct Node is
     pub line: int
     pub pos: int        ;; pozycja w źródle (dla diagnostyki)
     pub src: int        ;; dla funkcji: z którego skryptu pochodzi
+    pub text: string    ;; dla funkcji: oryginalny tekst (`declare -f`)
 end
 
 pub struct Parsed is
@@ -59,7 +60,7 @@ pub fn node(kind: string) -> Node is
     let w: [string] = []
     let r: [Redir] = []
     let k: [Node] = []
-    return Node { kind: kind, name: "", words: w, redirs: r, kids: k, flag: false, line: 0, pos: 0, src: 0 }
+    return Node { kind: kind, name: "", words: w, redirs: r, kids: k, flag: false, line: 0, pos: 0, src: 0, text: "" }
 end
 
 fn peek(p: &mut P) -> lex::Token is return p.toks[p.i] end
@@ -165,6 +166,18 @@ fn parse_andor(p: &mut P) -> Node is
 end
 
 fn parse_pipeline(p: &mut P) -> Node is
+    ;; `time [-p] potok` — mierzy cały potok
+    if is_word(p, "time") is
+        let mut t: Node = node("time")
+        t.line = line_of(p, peek(p).pos)
+        advance(p)
+        if is_word(p, "-p") is
+            t.flag = true
+            advance(p)
+        end
+        if peek(p).kind == "word" || is_redir_op(peek(p)) || is_op(p, "(") is t.kids.push(parse_pipeline(p)) end
+        return t
+    end
     let mut negate: bool = false
     if is_word(p, "!") is
         negate = true
@@ -360,6 +373,11 @@ fn parse_command(p: &mut P) -> Node is
     end
     let mut n: Node = parse_simple(p)
     n.pos = t.pos
+    if n.kind == "func" && !failed(p) is
+        let mut end_at: int = peek(p).pos
+        if end_at > p.src.len() || end_at <= t.pos is end_at = p.src.len() end
+        n.text = p.src[t.pos..end_at].trim()
+    end
     if block && !failed(p) is
         let depth: int = p.open_words.len() - 1
         let mut words: [string] = []
