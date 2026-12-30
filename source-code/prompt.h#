@@ -1,6 +1,6 @@
 using: 2027
 
-get [std::sys] from [*]
+get [std::sys] from [*] 
 get [std::conv] from [*]
 mod util
 mod theme
@@ -122,5 +122,57 @@ pub fn build_prompt(cwd: string, home: string, last_exit_code: int,
     out = out + exit_seg
     out = out + dur_seg
     out = out + pc
+    return out
+end
+
+;; `[prompt] -> format => {time} {dir}{git} {char}` — segmenty i kolory w klamrach
+fn fill(s: string, name: string, value: string) -> string is
+    return s.replace("{{" + name + "}}", value)
+end
+
+pub fn format_prompt(format: string, cwd: string, home: string, status: int, duration: int,
+                     depth: int, jobs: int, venv: string, user: string, host: string, git: git_info::GitInfo, theme: theme::Theme) -> string is
+    let mut out: string = format
+    let names: [string] = ["red", "green", "yellow", "blue", "magenta", "cyan", "white", "gray", "bold", "reset"]
+    let codes: [string] = ["31", "32", "33", "34", "35", "36", "37", "90", "1", "0"]
+    let mut i: int = 0
+    while i < names.len() is
+        out = fill(out, names[i], "\x1b[" + codes[i] + "m")
+        i += 1
+    end
+    let mut branch: string = ""
+    if git.branch != "" is
+        branch = " (" + git.branch
+        if git.dirty is branch = branch + "*" end
+        branch = branch + ")"
+    end
+    let mut st: string = ""
+    if status != 0 is st = " ✗" + to_string(status) end
+    let mut took: string = ""
+    if duration >= 0 is took = " " + format_duration_ms(duration) end
+    let mut mark: string = theme.prompt_ok
+    if status != 0 is mark = theme.prompt_err end
+    let mut symbol: string = "$"
+    if is_root() is symbol = "#" end
+    let parts: [string] = cwd.split("/")
+    let mut level: string = ""
+    if depth > 0 is level = " [" + to_string(depth + 1) + "]" end
+    let mut j: string = ""
+    if jobs > 0 is j = " &" + to_string(jobs) end
+    out = fill(out, "time", now_time_str())
+    out = fill(out, "user", user)
+    out = fill(out, "host", host)
+    out = fill(out, "dir", shorten_path(cwd, home))
+    out = fill(out, "basename", parts[parts.len() - 1])
+    out = fill(out, "git", branch)
+    out = fill(out, "status", st)
+    out = fill(out, "duration", took)
+    out = fill(out, "jobs", j)
+    out = fill(out, "depth", level)
+    out = fill(out, "venv", venv)
+    out = fill(out, "symbol", symbol)
+    out = fill(out, "char", mark + theme.prompt_char + "\x1b[0m")
+    out = fill(out, "nl", "\n")
+    if !out.ends_with(" ") is out = out + " " end
     return out
 end
