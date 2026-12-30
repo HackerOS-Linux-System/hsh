@@ -13,3 +13,9 @@ checkout<TAB>opis          propozycja z opisem (TAB albo dwie spacje)
 ```
 
 Linie `!` są wykonywane przy naciśnięciu Tab, więc instaluj tylko pliki, którym ufasz.
+
+## Wbudowane w binarkę
+
+`apt`, `systemctl`, `podman`, `flatpak`, `hpm`, `hacker`, `hsh-store`, `bit`, `git`, `h#`, `help`,
+`kill` i `set` działają bez instalowania czegokolwiek. Plik o tej samej nazwie w jednym z katalogów
+powyżej ma pierwszeństwo. Po zmianie plików tutaj: `python3 -I scripts/gen.py` (robi to też `scripts/build.sh`).
