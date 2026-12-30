@@ -1,0 +1,54 @@
+using: 2027
+;; hsh :: runtime — zsh dostarczany razem z hsh. Archiwum jest doklejone na końcu binarki
+;; (`scripts/build.sh`) i rozpakowywane przy pierwszym użyciu; zsh w systemie nie jest potrzebny.
+
+mod sys
+mod state
+mod builtins
+
+;; koniec pliku: `<16 cyfr rozmiaru>HSHZSHRT`
+fn extract(sh: &mut state::Shell, base: string) -> string is
+    let exe: string = "/proc/" + to_string(sys::current_pid()) + "/exe"
+    let script: string = "m=$(tail -c 24 \"$1\" | tr -d '\\0'); case $m in *HSHZSHRT) ;; *) exit 1;; esac; n=$(printf %s \"$m\" | cut -c1-16 | sed 's/^0*//'); d=\"$2/zsh-$n\"; [ -x \"$d/bin/zsh\" ] || {{ t=\"$d.$$\"; mkdir -p \"$t\" && tail -c $((n + 24)) \"$1\" | head -c \"$n\" | tar -xzf - -C \"$t\" && {{ mv \"$t\" \"$d\" 2>/dev/null || rm -rf \"$t\"; }}; }}; printf %s \"$d\" > \"$2/current\""
+    let pid: int = sys::fork()
+    if pid == 0 is
+        sys::reset_signals()
+        sys::setenv("HSH_X_EXE", exe)
+        sys::exec(["/bin/sh", "-c", script, "hsh-runtime", exe, base])
+        sys::exit_now(127)
+    end
+    if pid < 0 is return "" end
+    if sys::wait(pid, false) != 0 is return "" end
+    return sys::read_file(base + "/current")
+end
+
+;; katalog z `bin/zsh` i `functions/`, "" gdy hsh nie ma własnego zsh
+pub fn dir(sh: &mut state::Shell) -> string is
+    let cached: string = state::get(sh, "HSH_RUNTIME_DIR")
+    if cached == "-" is return "" end
+    if cached != "" && sys::is_file(cached + "/bin/zsh") is return cached end
+    let custom: string = state::get(sh, "HSH_ZSH_RUNTIME")
+    let mut found: string = ""
+    if custom != "" && sys::is_file(custom + "/bin/zsh") is found = custom end
+    if found == "" is
+        let base: string = state::get(sh, "HOME") + "/.hackeros/hsh/runtime"
+        sys::mkdirs(base)
+        found = extract(sh, base)
+    end
+    if found == "" && sys::is_file("/usr/lib/hsh/zsh/bin/zsh") is found = "/usr/lib/hsh/zsh" end
+    if found == "" is state::set(sh, "HSH_RUNTIME_DIR", "-") else is state::set(sh, "HSH_RUNTIME_DIR", found) end
+    return found
+end
+
+;; ścieżka do zsh; systemowy tylko gdy hsh zbudowano bez dołączonego
+pub fn zsh(sh: &mut state::Shell) -> string is
+    let d: string = dir(sh)
+    if d != "" is return d + "/bin/zsh" end
+    return builtins::find_in_path(sh, "zsh")
+end
+
+pub fn fpath(sh: &mut state::Shell) -> string is
+    let d: string = dir(sh)
+    if d == "" is return "" end
+    return d + "/functions"
+end
