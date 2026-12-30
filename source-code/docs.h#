@@ -70,8 +70,10 @@ pub fn docs_show(topic: string) is
     end
     if topic == "config" is
         writeln("KONFIGURACJA — ~/.hshrc")
-        writeln("  Sekcje: [shell] [prompt] [aliases] [env] [completion] [safety] [scripts]")
-        writeln("  Format: key = \"value\"")
+        writeln("  Format .hk: `-> klucz => wartość`, komentarz to linia od `!`")
+        writeln("  Sekcje: [shell] [prompt] [aliases] [scripts] [env] [path] [hooks] [completion] [safety]")
+        writeln("  [scripts]  -> script1 => apt update      (potem: script1)")
+        writeln("  hsh-settings zmienia ustawienia, hsh-reload wczytuje plik od nowa.")
         return
     end
     if topic == "security" is
@@ -83,8 +85,9 @@ pub fn docs_show(topic: string) is
     end
     if topic == "themes" is
         writeln("MOTYWY")
-        writeln("  theme            pokaż aktualny motyw i listę dostępnych")
-        writeln("  theme NAZWA      zmień motyw")
+        writeln("  hsh-theme        pokaż aktualny motyw i listę dostępnych")
+        writeln("  hsh-theme NAZWA  zmień motyw")
+        writeln("  hsh-store      wtyczki i motywy zsh")
         return
     end
     writeln("Nieznany temat: " + topic)
