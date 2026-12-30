@@ -1,0 +1,16 @@
+! /etc/hsh/hshrc — ustawienia systemowe hsh w HackerOS (format .hk).
+! Czytane przed ~/.hshrc, więc użytkownik może wszystko nadpisać.
+! MOTD (/usr/libexec/hackeros-motd) hsh uruchamia sam.
+
+[shell]
+-> source => ["/etc/hsh/hackeros.hsh"]
+
+[path]
+-> prepend => ["~/.local/bin"]
+
+[env]
+-> LS_COLORS => di=1;34:ln=1;36:so=1;35:pi=1;33:ex=1;32
+
+[aliases]
+-> ls => ls --color=auto
+-> ll => ls -lah --color=auto
