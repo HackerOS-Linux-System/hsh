@@ -1,0 +1,41 @@
+# podman
+run	uruchom kontener
+exec	polecenie w kontenerze
+ps	lista kontenerów
+images	lista obrazów
+pull	pobierz obraz
+push
+build	zbuduj obraz
+start
+stop
+restart
+rm	usuń kontener
+rmi	usuń obraz
+logs
+inspect
+cp
+commit
+tag
+save
+load
+login
+logout
+network
+volume
+pod
+system
+compose
+kill
+stats
+top
+-it	interaktywnie
+--rm
+
+[exec stop restart logs kill top stats]
+!podman ps --format '{{.Names}}' 2>/dev/null
+
+[start rm inspect cp commit]
+!podman ps -a --format '{{.Names}}' 2>/dev/null
+
+[run rmi tag push save]
+!podman images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null
