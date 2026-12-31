@@ -1,23 +1,32 @@
-#!/usr/bin/env python3
-"""Wbudowuje pliki `completions/` i `zsh/` w binarkę: tworzy source-code/assets.h#."""
-import pathlib
+#!/usr/bin/env wren
+// Wbudowuje pliki `completions/` i `zsh/` w binarkę: tworzy source-code/assets.h#.
+import "os" for Process
+import "std/fs" for Fs
+import "std/path" for Path
 
-root = pathlib.Path(__file__).resolve().parent.parent
+var root = Path.dirname(Path.dirname(Path.resolve(Process.allArguments[1])))
 
+// literał H#: klamry są interpolacją, więc też je podwajamy
+var lit = Fn.new {|text|
+  var out = text.replace("\\", "\\\\").replace("\"", "\\\"")
+  out = out.replace("{", "{{").replace("}", "}}")
+  return "\"" + out.replace("\t", "\\t").replace("\n", "\\n") + "\""
+}
 
-def lit(text):
-    out = text.replace("\\", "\\\\").replace('"', '\\"')
-    out = out.replace("{", "{{").replace("}", "}}")
-    return '"' + out.replace("\t", "\\t").replace("\n", "\\n") + '"'
-
-
-code = ["using: 2027", ";; WYGENEROWANE przez scripts/gen.py - nie edytować ręcznie", ""]
-code.append("pub fn completion(cmd: string) -> string is")
-for f in sorted((root / "completions").iterdir()):
-    if f.name != "README.md":
-        code.append(f'    if cmd == "{f.name}" is return {lit(f.read_text())} end')
-code += ['    return ""', "end", "", "pub fn zsh_script(name: string) -> string is"]
-for f in sorted((root / "zsh").glob("*.zsh")):
-    code.append(f'    if name == "{f.stem}" is return {lit(f.read_text())} end')
-code += ['    return ""', "end", ""]
-(root / "source-code" / "assets.h#").write_text("\n".join(code))
+var code = ["using: 2027", ";; WYGENEROWANE przez scripts/gen.wren - nie edytować ręcznie", ""]
+code.add("pub fn completion(cmd: string) -> string is")
+for (name in Fs.list(Path.join(root, "completions"))) {
+  if (name != "README.md") {
+    var text = Fs.read(Path.join(root, "completions/" + name))
+    code.add("    if cmd == \"%(name)\" is return %(lit.call(text)) end")
+  }
+}
+code = code + ["    return \"\"", "end", "", "pub fn zsh_script(name: string) -> string is"]
+for (name in Fs.list(Path.join(root, "zsh"))) {
+  if (name.endsWith(".zsh")) {
+    var text = Fs.read(Path.join(root, "zsh/" + name))
+    code.add("    if name == \"%(name[0...-4])\" is return %(lit.call(text)) end")
+  }
+}
+code = code + ["    return \"\"", "end", ""]
+Fs.write(Path.join(root, "source-code/assets.h#"), code.join("\n"))
